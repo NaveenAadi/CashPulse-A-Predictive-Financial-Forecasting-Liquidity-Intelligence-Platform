@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+backend/cashpulse.db
+backend/generated_reports/
+.DS_Store

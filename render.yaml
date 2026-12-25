@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: cashpulse-fyp
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt && python ml/train_models.py && python chatbot/train_chatbot.py
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: CASHPULSE_SECRET
+        generateValue: true
