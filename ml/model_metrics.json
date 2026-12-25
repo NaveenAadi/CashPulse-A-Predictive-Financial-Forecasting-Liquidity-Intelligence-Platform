@@ -1,0 +1,57 @@
+{
+  "dataset": {
+    "total_transactions": 1161,
+    "date_range": "2025-01-01 to 2026-03-26",
+    "categories": [
+      "Client Payment",
+      "Loan EMI",
+      "Marketing",
+      "Operations",
+      "Rent",
+      "Salary",
+      "Supplier",
+      "Tax & Govt",
+      "Utilities"
+    ],
+    "banks": [
+      "Bank Alfalah",
+      "HBL",
+      "Meezan Bank",
+      "UBL"
+    ]
+  },
+  "nlp_categorizer": {
+    "best_model": "LogisticRegression",
+    "all_models": {
+      "LogisticRegression": {
+        "test_accuracy": 99.14,
+        "cv_5fold_accuracy": 98.79,
+        "precision": 99.19,
+        "recall": 99.14,
+        "f1_score": 99.01
+      },
+      "LinearSVC": {
+        "test_accuracy": 99.14,
+        "cv_5fold_accuracy": 98.88,
+        "precision": 99.19,
+        "recall": 99.14,
+        "f1_score": 99.01
+      },
+      "RandomForest": {
+        "test_accuracy": 99.14,
+        "cv_5fold_accuracy": 98.97,
+        "precision": 99.18,
+        "recall": 99.14,
+        "f1_score": 99.01
+      }
+    }
+  },
+  "time_series_forecaster": {
+    "engine": "Additive Fourier Trend-Seasonality (Prophet-Compatible)",
+    "holdout_days": 45,
+    "mae_pkr": 184263.62,
+    "rmse_pkr": 222777.11,
+    "mape_percent": 2.74,
+    "forecast_accuracy_percent": 97.26
+  }
+}
