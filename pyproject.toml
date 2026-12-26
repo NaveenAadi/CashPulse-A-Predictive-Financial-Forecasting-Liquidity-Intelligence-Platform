@@ -1,2 +1,23 @@
+[project]
+name = "cashpulse-fyp"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi==0.115.0",
+  "uvicorn[standard]==0.30.6",
+  "python-multipart==0.0.12",
+  "pydantic==2.9.2",
+  "pandas==2.2.3",
+  "numpy==1.26.4",
+  "scikit-learn==1.5.2",
+  "joblib==1.4.2",
+  "matplotlib==3.9.2",
+  "openpyxl==3.1.5",
+  "pdfplumber==0.11.4",
+  "reportlab==4.2.5",
+  "pillow==10.4.0",
+  "pytesseract==0.3.13",
+]
+
 [tool.vercel]
 entrypoint = "backend.main:app"
