@@ -50,14 +50,19 @@ from sklearn.linear_model import Ridge
 
 # ── PATHS & CONFIG ──────────────────────────────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DB_PATH = os.environ.get("CASHPULSE_DB_PATH", os.path.join(BASE_DIR, "backend", "cashpulse.db"))
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+RUNTIME_WRITABLE_DIR = "/tmp" if IS_VERCEL else os.path.join(BASE_DIR, "backend")
+
+DB_PATH = os.environ.get("CASHPULSE_DB_PATH", os.path.join(RUNTIME_WRITABLE_DIR, "cashpulse.db"))
 MODEL_PATH = os.path.join(BASE_DIR, "ml", "categorizer_model.joblib")
 METRICS_PATH = os.path.join(BASE_DIR, "ml", "model_metrics.json")
-REPORTS_DIR = os.path.join(BASE_DIR, "backend", "generated_reports")
+REPORTS_DIR = os.environ.get("CASHPULSE_REPORTS_DIR", os.path.join(RUNTIME_WRITABLE_DIR, "generated_reports"))
 FRONTEND_PATH = os.path.join(BASE_DIR, "frontend", "index.html")
 SECRET_KEY = os.environ.get("CASHPULSE_SECRET", "cashpulse-fyp-2026-secret-key")
 
+os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 os.makedirs(REPORTS_DIR, exist_ok=True)
+
 
 # ── LOAD ML MODEL & METRICS ────────────────────────────────────────────────
 nlp_model = joblib.load(MODEL_PATH) if os.path.exists(MODEL_PATH) else None
