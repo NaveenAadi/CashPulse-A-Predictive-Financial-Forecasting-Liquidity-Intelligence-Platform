@@ -5,20 +5,37 @@ import re
 import json
 import hmac
 import time
+import secrets
 import uuid
 import base64
 import hashlib
 import sqlite3
+import tempfile
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 import joblib
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Header
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
+from dotenv import load_dotenv
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
+
+POSTGRES_INTEGRITY_ERROR = (
+    psycopg.IntegrityError if psycopg is not None else sqlite3.IntegrityError
+)
 
 # Optional heavy libraries (graceful fallback if not installed yet)
 try:
@@ -50,19 +67,47 @@ from sklearn.linear_model import Ridge
 
 # ── PATHS & CONFIG ──────────────────────────────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
-RUNTIME_WRITABLE_DIR = "/tmp" if IS_VERCEL else os.path.join(BASE_DIR, "backend")
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+IS_PRODUCTION = os.environ.get("CASHPULSE_ENV") == "production"
+CASHPULSE_SECRET = os.environ.get("CASHPULSE_SECRET")
+DATABASE_URL = os.environ.get("DATABASE_URL")
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+SUPABASE_API_KEY = SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY
+SUPABASE_REPORTS_BUCKET = os.environ.get("SUPABASE_REPORTS_BUCKET", "cashpulse-reports")
+REPORTS_IN_SUPABASE = bool(SUPABASE_URL and SUPABASE_API_KEY)
+if IS_PRODUCTION:
+    missing_production_settings = [
+        name for name, value in (
+            ("DATABASE_URL", DATABASE_URL),
+            ("SUPABASE_URL", SUPABASE_URL),
+            ("SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY", SUPABASE_API_KEY),
+            ("CASHPULSE_SECRET", CASHPULSE_SECRET),
+        ) if not value
+    ]
+    if missing_production_settings:
+        raise RuntimeError(
+            "Missing required production environment variables: "
+            + ", ".join(missing_production_settings)
+        )
+    if psycopg is None:
+        raise RuntimeError("The psycopg package is required for the production PostgreSQL connection.")
 
-DB_PATH = os.environ.get("CASHPULSE_DB_PATH", os.path.join(RUNTIME_WRITABLE_DIR, "cashpulse.db"))
+DB_PATH = os.environ.get("CASHPULSE_DB_PATH", os.path.join(BASE_DIR, "backend", "cashpulse.db"))
 MODEL_PATH = os.path.join(BASE_DIR, "ml", "categorizer_model.joblib")
 METRICS_PATH = os.path.join(BASE_DIR, "ml", "model_metrics.json")
-REPORTS_DIR = os.environ.get("CASHPULSE_REPORTS_DIR", os.path.join(RUNTIME_WRITABLE_DIR, "generated_reports"))
+REPORTS_DIR = (
+    os.path.join(tempfile.gettempdir(), "cashpulse_generated_reports")
+    if IS_PRODUCTION else os.path.join(BASE_DIR, "backend", "generated_reports")
+)
 FRONTEND_PATH = os.path.join(BASE_DIR, "frontend", "index.html")
-SECRET_KEY = os.environ.get("CASHPULSE_SECRET", "cashpulse-fyp-2026-secret-key")
+if not CASHPULSE_SECRET:
+    CASHPULSE_SECRET = secrets.token_urlsafe(48)
+    print("Warning: CASHPULSE_SECRET is unset; using a temporary local signing key.")
+SECRET_KEY = CASHPULSE_SECRET
 
-os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 os.makedirs(REPORTS_DIR, exist_ok=True)
-
 
 # ── LOAD ML MODEL & METRICS ────────────────────────────────────────────────
 nlp_model = joblib.load(MODEL_PATH) if os.path.exists(MODEL_PATH) else None
@@ -89,62 +134,185 @@ if os.path.exists(CHATBOT_METRICS_PATH):
         chatbot_metrics = json.load(f)
 
 # ── DATABASE INIT ──────────────────────────────────────────────────────────
+class PostgresConnection:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, query, parameters=()):
+        return self.connection.execute(query.replace("?", "%s"), parameters)
+
+    def commit(self):
+        self.connection.commit()
+
+    def close(self):
+        self.connection.close()
+
+
 def get_db():
+    if DATABASE_URL:
+        if psycopg is None:
+            raise RuntimeError("DATABASE_URL is set, but the psycopg package is not installed.")
+        connection = psycopg.connect(
+            DATABASE_URL,
+            row_factory=dict_row,
+            prepare_threshold=None,
+        )
+        return PostgresConnection(connection)
+
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
+
 def init_db():
     conn = get_db()
-    cur = conn.cursor()
-    cur.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            email TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            role TEXT DEFAULT 'SME Owner',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS transactions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            transaction_date TEXT NOT NULL,
-            description TEXT NOT NULL,
-            amount REAL NOT NULL,
-            transaction_type TEXT NOT NULL,
-            category TEXT NOT NULL,
-            bank TEXT DEFAULT 'HBL',
-            balance REAL DEFAULT 0,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (user_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS reports (
-            id TEXT PRIMARY KEY,
-            user_id INTEGER NOT NULL,
-            title TEXT NOT NULL,
-            report_type TEXT NOT NULL,
-            format TEXT NOT NULL,
-            file_path TEXT NOT NULL,
-            file_size TEXT NOT NULL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (user_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS chat_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            role TEXT NOT NULL,
-            message TEXT NOT NULL,
-            intent TEXT,
-            confidence REAL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (user_id) REFERENCES users(id)
-        );
-    """)
+    if DATABASE_URL:
+        schema = (
+            """CREATE TABLE IF NOT EXISTS users (
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                name TEXT NOT NULL,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT DEFAULT 'SME Owner',
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE IF NOT EXISTS transactions (
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id),
+                transaction_date TEXT NOT NULL,
+                description TEXT NOT NULL,
+                amount DOUBLE PRECISION NOT NULL,
+                transaction_type TEXT NOT NULL,
+                category TEXT NOT NULL,
+                bank TEXT DEFAULT 'HBL',
+                balance DOUBLE PRECISION DEFAULT 0,
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE IF NOT EXISTS reports (
+                id TEXT PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id),
+                title TEXT NOT NULL,
+                report_type TEXT NOT NULL,
+                format TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_size TEXT NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE IF NOT EXISTS chat_history (
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id),
+                role TEXT NOT NULL,
+                message TEXT NOT NULL,
+                intent TEXT,
+                confidence DOUBLE PRECISION,
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            )""",
+        )
+        for statement in schema:
+            conn.execute(statement)
+    else:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT DEFAULT 'SME Owner',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                transaction_date TEXT NOT NULL,
+                description TEXT NOT NULL,
+                amount REAL NOT NULL,
+                transaction_type TEXT NOT NULL,
+                category TEXT NOT NULL,
+                bank TEXT DEFAULT 'HBL',
+                balance REAL DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS reports (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                report_type TEXT NOT NULL,
+                format TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_size TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS chat_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                message TEXT NOT NULL,
+                intent TEXT,
+                confidence REAL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+        """)
     conn.commit()
     conn.close()
 
 init_db()
+
+
+def _storage_request(method: str, object_path: str, data: Optional[bytes] = None, content_type: Optional[str] = None) -> bytes:
+    if not REPORTS_IN_SUPABASE:
+        raise HTTPException(status_code=503, detail="Supabase Storage is not configured.")
+
+    bucket_url = f"{SUPABASE_URL}/storage/v1/object/{quote(SUPABASE_REPORTS_BUCKET, safe='')}"
+    if method == "DELETE":
+        url = bucket_url
+        data = json.dumps({"prefixes": [object_path]}).encode("utf-8")
+        content_type = "application/json"
+    else:
+        url = f"{bucket_url}/{quote(object_path, safe='/')}"
+
+    headers = {"apikey": SUPABASE_API_KEY}
+    if not SUPABASE_SECRET_KEY:
+        headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"
+    if content_type:
+        headers["Content-Type"] = content_type
+    if method == "POST":
+        headers["x-upsert"] = "false"
+
+    request = Request(url, data=data, headers=headers, method=method)
+    try:
+        with urlopen(request, timeout=30) as response:
+            return response.read()
+    except HTTPError as exc:
+        if method == "DELETE" and exc.code == 404:
+            return b""
+        if exc.code == 404:
+            raise HTTPException(status_code=404, detail="Stored report file was not found.")
+        raise HTTPException(status_code=502, detail="Supabase Storage request failed.")
+    except URLError as exc:
+        raise HTTPException(status_code=502, detail="Could not connect to Supabase Storage.") from exc
+
+
+def upload_report_file(local_path: str, object_path: str) -> None:
+    extension = os.path.splitext(local_path)[1].lower()
+    content_type = (
+        "application/pdf" if extension == ".pdf"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    with open(local_path, "rb") as report_file:
+        _storage_request("POST", object_path, report_file.read(), content_type)
+
+
+def delete_report_file(file_path: str) -> None:
+    if not file_path:
+        return
+    if REPORTS_IN_SUPABASE:
+        _storage_request("DELETE", file_path)
+    elif os.path.exists(file_path):
+        os.remove(file_path)
+
 
 # ── AUTH HELPERS ───────────────────────────────────────────────────────────
 def hash_password(password: str) -> str:
@@ -497,12 +665,12 @@ def register(req: RegisterReq):
     conn = get_db()
     try:
         cur = conn.execute(
-            "INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)",
+            "INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?) RETURNING id",
             (req.name.strip(), req.email.strip().lower(), hash_password(req.password), req.role or "SME Owner")
         )
+        uid = cur.fetchone()["id"]
         conn.commit()
-        uid = cur.lastrowid
-    except sqlite3.IntegrityError:
+    except (sqlite3.IntegrityError, POSTGRES_INTEGRITY_ERROR):
         conn.close()
         raise HTTPException(status_code=409, detail="An account with this email already exists")
     conn.close()
@@ -576,11 +744,12 @@ def create_transaction(req: TransactionReq, user=Depends(get_current_user)):
     category = req.category.strip() if req.category and req.category.strip() else categorize_transaction(req.description, tx_type)
     conn = get_db()
     cur = conn.execute(
-        "INSERT INTO transactions (user_id, transaction_date, description, amount, transaction_type, category, bank) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO transactions (user_id, transaction_date, description, amount, transaction_type, category, bank) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
         (user["id"], req.transaction_date, req.description.strip(), float(req.amount), tx_type, category, req.bank or "HBL")
     )
+    tx_id = cur.fetchone()["id"]
     conn.commit()
-    new_row = conn.execute("SELECT * FROM transactions WHERE id = ?", (cur.lastrowid,)).fetchone()
+    new_row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
     conn.close()
     return {"success": True, "data": dict(new_row)}
 
@@ -715,7 +884,13 @@ def parse_statement_bytes(filename: str, raw_bytes: bytes) -> List[Dict[str, Any
             return parsed
     elif ext in (".png", ".jpg", ".jpeg") and pytesseract is not None:
         img = Image.open(io.BytesIO(raw_bytes))
-        extracted_text = pytesseract.image_to_string(img)
+        try:
+            extracted_text = pytesseract.image_to_string(img)
+        except pytesseract.TesseractNotFoundError:
+            raise HTTPException(
+                status_code=501,
+                detail="Image OCR is unavailable on this deployment. Upload a CSV, Excel, or text-based PDF statement instead."
+            )
 
     # Regex fallback for plain-text PDF / OCR lines (captures amount + trailing balance if present)
     line_re = re.compile(r"(\d{4}-\d{2}-\d{2}|\d{2}[-/]\d{2}[-/]\d{2,4})\s+(.+?)\s+((?:[0-9,]+(?:\.\d{2})?\s*)+)$")
@@ -894,7 +1069,8 @@ def generate_report(req: ReportReq, user=Depends(get_current_user)):
         "cash_runway": "Cash Runway Report"
     }
     title = f"{title_map.get(req.type, 'Financial Report')} — {datetime.today().strftime('%b %Y')}"
-    filename = f"cashpulse_{req.type}_{rep_id}.{fmt}"
+    safe_report_type = re.sub(r"[^a-z0-9_-]+", "_", req.type.lower()).strip("_") or "report"
+    filename = f"cashpulse_{safe_report_type}_{rep_id}.{fmt}"
     fpath = os.path.join(REPORTS_DIR, filename)
 
     if fmt == "pdf" and SimpleDocTemplate is not None:
@@ -962,10 +1138,15 @@ def generate_report(req: ReportReq, user=Depends(get_current_user)):
             f.write(json.dumps({"title": title, "summary": state}, indent=2))
 
     size_kb = max(1, round(os.path.getsize(fpath) / 1024, 1))
+    stored_path = fpath
+    if REPORTS_IN_SUPABASE:
+        stored_path = f"{user['id']}/{filename}"
+        upload_report_file(fpath, stored_path)
+
     conn = get_db()
     conn.execute(
         "INSERT INTO reports (id, user_id, title, report_type, format, file_path, file_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (rep_id, user["id"], title, req.type, fmt, fpath, f"{size_kb} KB")
+        (rep_id, user["id"], title, req.type, fmt, stored_path, f"{size_kb} KB")
     )
     conn.commit()
     conn.close()
@@ -974,7 +1155,7 @@ def generate_report(req: ReportReq, user=Depends(get_current_user)):
 @app.get("/api/reports/list")
 def list_reports(user=Depends(get_current_user)):
     conn = get_db()
-    rows = conn.execute("SELECT id, title, report_type, format, file_size AS fileSize, created_at AS createdAt FROM reports WHERE user_id = ? ORDER BY created_at DESC", (user["id"],)).fetchall()
+    rows = conn.execute('SELECT id, title, report_type, format, file_size AS "fileSize", created_at AS "createdAt" FROM reports WHERE user_id = ? ORDER BY created_at DESC', (user["id"],)).fetchall()
     conn.close()
     return {"success": True, "data": {"reports": [dict(r) for r in rows]}}
 
@@ -983,7 +1164,21 @@ def download_report(report_id: str, user=Depends(get_current_user)):
     conn = get_db()
     row = conn.execute("SELECT * FROM reports WHERE id = ? AND user_id = ?", (report_id, user["id"])).fetchone()
     conn.close()
-    if not row or not os.path.exists(row["file_path"]):
+    if not row:
+        raise HTTPException(status_code=404, detail="Report file not found")
+    if REPORTS_IN_SUPABASE:
+        contents = _storage_request("GET", row["file_path"])
+        media_type = (
+            "application/pdf" if row["format"] == "pdf"
+            else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        filename = row["file_path"].rsplit("/", 1)[-1]
+        return Response(
+            content=contents,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{quote(filename, safe="")}"'}
+        )
+    if not os.path.exists(row["file_path"]):
         raise HTTPException(status_code=404, detail="Report file not found")
     return FileResponse(row["file_path"], filename=os.path.basename(row["file_path"]))
 
@@ -1115,11 +1310,7 @@ def clear_user_data(user=Depends(get_current_user)):
     conn = get_db()
     rep_rows = conn.execute("SELECT file_path FROM reports WHERE user_id = ?", (user["id"],)).fetchall()
     for r in rep_rows:
-        if r["file_path"] and os.path.exists(r["file_path"]):
-            try:
-                os.remove(r["file_path"])
-            except OSError:
-                pass
+        delete_report_file(r["file_path"])
     conn.execute("DELETE FROM transactions WHERE user_id = ?", (user["id"],))
     conn.execute("DELETE FROM reports WHERE user_id = ?", (user["id"],))
     conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user["id"],))
@@ -1136,11 +1327,7 @@ def delete_account(req: DeleteAccountReq, user=Depends(get_current_user)):
         raise HTTPException(status_code=401, detail="Incorrect password. Account deletion cancelled.")
     rep_rows = conn.execute("SELECT file_path FROM reports WHERE user_id = ?", (user["id"],)).fetchall()
     for r in rep_rows:
-        if r["file_path"] and os.path.exists(r["file_path"]):
-            try:
-                os.remove(r["file_path"])
-            except OSError:
-                pass
+        delete_report_file(r["file_path"])
     conn.execute("DELETE FROM transactions WHERE user_id = ?", (user["id"],))
     conn.execute("DELETE FROM reports WHERE user_id = ?", (user["id"],))
     conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user["id"],))
@@ -1161,8 +1348,8 @@ def system_info():
             "appName": "CashPulse",
             "version": "v2.1.0",
             "releaseDate": "2026",
-            "stack": "FastAPI + SQLite + Scikit-learn + Prophet-Compatible Time-Series + Chart.js",
-            "database": "SQLite (cashpulse.db) — Connected",
+            "stack": "FastAPI + PostgreSQL/SQLite + Scikit-learn + Prophet-Compatible Time-Series + Chart.js",
+            "database": "Supabase PostgreSQL — Connected" if DATABASE_URL else "SQLite (cashpulse.db) — Connected",
             "models": {
                 "categorizer": {"name": "TF-IDF + LogisticRegression", "accuracy": nlp_acc},
                 "forecaster": {"name": "Prophet-Compatible Fourier Time-Series", "accuracy": ts_acc},
@@ -1174,5 +1361,9 @@ def system_info():
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 5000))
-    is_render = os.environ.get("RENDER") is not None
-    uvicorn.run("backend.main:app" if is_render else "main:app", host="0.0.0.0", port=port, reload=not is_render)
+    uvicorn.run(
+        "backend.main:app" if IS_PRODUCTION else "main:app",
+        host="0.0.0.0",
+        port=port,
+        reload=not IS_PRODUCTION,
+    )
