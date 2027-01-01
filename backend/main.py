@@ -11,6 +11,7 @@ import base64
 import hashlib
 import sqlite3
 import tempfile
+import zipfile
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 from urllib.error import HTTPError, URLError
@@ -20,11 +21,27 @@ from urllib.request import Request, urlopen
 import joblib
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Header
+from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from openpyxl.utils.exceptions import InvalidFileException
+from pdfminer.pdfdocument import PDFPasswordIncorrect, PDFEncryptionError
+from pdfminer.pdfparser import PDFSyntaxError
 from pydantic import BaseModel
 from dotenv import load_dotenv
+if __package__:
+    from .version import VERSION
+    from .statement_layouts import extract_available_balance_statement, balance_warnings
+    from .statement_security import StatementError, unlock_excel, check_attempts, record_failure, clear_attempts
+    from .financial import calculate_financial_state, calculate_runway
+    from .reporting import REPORT_TITLES, build_report_model, render_pdf, render_xlsx
+else:
+    from version import VERSION
+    from statement_layouts import extract_available_balance_statement, balance_warnings
+    from statement_security import StatementError, unlock_excel, check_attempts, record_failure, clear_attempts
+    from financial import calculate_financial_state, calculate_runway
+    from reporting import REPORT_TITLES, build_report_model, render_pdf, render_xlsx
 
 try:
     import psycopg
@@ -186,6 +203,7 @@ def init_db():
                 category TEXT NOT NULL,
                 bank TEXT DEFAULT 'HBL',
                 balance DOUBLE PRECISION DEFAULT 0,
+                balance_observed BOOLEAN NOT NULL DEFAULT FALSE,
                 created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
             )""",
             """CREATE TABLE IF NOT EXISTS reports (
@@ -230,6 +248,7 @@ def init_db():
                 category TEXT NOT NULL,
                 bank TEXT DEFAULT 'HBL',
                 balance REAL DEFAULT 0,
+                balance_observed INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(id)
             );
@@ -255,6 +274,23 @@ def init_db():
                 FOREIGN KEY (user_id) REFERENCES users(id)
             );
         """)
+    if DATABASE_URL:
+        conn.execute(
+            "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS "
+            "balance_observed BOOLEAN NOT NULL DEFAULT FALSE"
+        )
+    else:
+        transaction_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
+        }
+        if "balance_observed" not in transaction_columns:
+            conn.execute(
+                "ALTER TABLE transactions ADD COLUMN balance_observed INTEGER NOT NULL DEFAULT 0"
+            )
+    conn.execute("""CREATE TABLE IF NOT EXISTS statement_imports (
+        user_id BIGINT NOT NULL, fingerprint TEXT NOT NULL,
+        PRIMARY KEY (user_id, fingerprint)
+    )""")
     conn.commit()
     conn.close()
 
@@ -417,119 +453,22 @@ def compute_financial_state(user_id: int) -> Dict[str, Any]:
     ).fetchall()
     conn.close()
 
-    txs = [dict(r) for r in rows]
-    if not txs:
-        return {
-            "transactions": [],
-            "currentBalance": 0.0,
-            "monthlyIncome": 0.0,
-            "monthlyExpense": 0.0,
-            "incomeChange": 0.0,
-            "expenseChange": 0.0,
-            "dailyBurn": 0.0,
-            "monthlyBurn": 0.0,
-            "runwayDays": 0,
-            "zeroDate": "N/A",
-            "status": "empty",
-            "categoryBreakdown": [],
-            "monthlySeries": [],
-            "dailyBalances": []
-        }
-
-    df = pd.DataFrame(txs)
-    df["date"] = pd.to_datetime(df["transaction_date"], errors="coerce").fillna(pd.Timestamp.today())
-    df["signed"] = np.where(df["transaction_type"] == "income", df["amount"], -df["amount"])
-
-    # Use explicit closing balance if available, else cumulative sum
-    if (df["balance"] > 0).any():
-        current_balance = float(df.iloc[-1]["balance"])
-        daily = df.groupby("date", as_index=False).agg(balance=("balance", "last"))
-    else:
-        df["cum_bal"] = df["signed"].cumsum()
-        current_balance = max(0.0, float(df.iloc[-1]["cum_bal"]))
-        daily = df.groupby("date", as_index=False).agg(balance=("cum_bal", "last"))
-
-    df["ym"] = df["date"].dt.to_period("M").astype(str)
-    monthly = df.groupby(["ym", "transaction_type"])["amount"].sum().unstack(fill_value=0.0).sort_index()
-    if "income" not in monthly.columns:
-        monthly["income"] = 0.0
-    if "expense" not in monthly.columns:
-        monthly["expense"] = 0.0
-
-    last_m_inc = float(monthly["income"].iloc[-1])
-    last_m_exp = float(monthly["expense"].iloc[-1])
-    prev_m_inc = float(monthly["income"].iloc[-2]) if len(monthly) > 1 else last_m_inc
-    prev_m_exp = float(monthly["expense"].iloc[-2]) if len(monthly) > 1 else last_m_exp
-
-    inc_chg = round(((last_m_inc - prev_m_inc) / max(prev_m_inc, 1.0)) * 100, 1)
-    exp_chg = round(((last_m_exp - prev_m_exp) / max(prev_m_exp, 1.0)) * 100, 1)
-
-    # Average monthly burn (gross expense or net burn)
-    avg_monthly_exp = float(monthly["expense"].tail(3).mean())
-    avg_monthly_inc = float(monthly["income"].tail(3).mean())
-    net_monthly_burn = avg_monthly_exp - avg_monthly_inc
-    effective_monthly_burn = net_monthly_burn if net_monthly_burn > 0 else avg_monthly_exp * 0.35
-    daily_burn = max(1.0, effective_monthly_burn / 30.0)
-
-    if current_balance <= 0:
-        runway_days = 0
-        zero_date = "Immediate"
-        status = "critical"
-    elif net_monthly_burn <= 0:
-        # Cash-flow positive: show gross-expense coverage runway
-        runway_days = min(365, int(round(current_balance / max(avg_monthly_exp / 30.0, 1.0))))
-        zero_date = (datetime.today() + timedelta(days=runway_days)).strftime("%d %b %Y")
-        status = "healthy" if runway_days > 60 else ("warning" if runway_days > 30 else "critical")
-    else:
-        runway_days = max(1, int(round(current_balance / daily_burn)))
-        zero_date = (datetime.today() + timedelta(days=runway_days)).strftime("%d %b %Y")
-        status = "critical" if runway_days <= 30 else ("warning" if runway_days <= 60 else "healthy")
-
-    # Category breakdown (expenses)
-    exp_df = df[df["transaction_type"] == "expense"]
-    total_exp = float(exp_df["amount"].sum()) or 1.0
-    cat_grp = exp_df.groupby("category")["amount"].sum().sort_values(ascending=False)
-    category_breakdown = [
-        {"category": str(cat), "amount": round(float(val), 2), "percent": round((float(val) / total_exp) * 100, 1)}
-        for cat, val in cat_grp.head(6).items()
-    ]
-
-    monthly_series = [
-        {
-            "month": str(idx),
-            "income": round(float(row["income"]), 2),
-            "expense": round(float(row["expense"]), 2)
-        }
-        for idx, row in monthly.tail(6).iterrows()
-    ]
-
-    daily_balances = [
-        {"date": r["date"].strftime("%Y-%m-%d"), "balance": round(float(r["balance"]), 2)}
-        for _, r in daily.tail(45).iterrows()
-    ]
-
-    return {
-        "transactions": txs,
-        "currentBalance": round(current_balance, 2),
-        "monthlyIncome": round(avg_monthly_inc, 2),
-        "monthlyExpense": round(avg_monthly_exp, 2),
-        "incomeChange": inc_chg,
-        "expenseChange": exp_chg,
-        "dailyBurn": round(avg_monthly_exp / 30.0, 2),
-        "monthlyBurn": round(avg_monthly_exp, 2),
-        "netMonthlyBurn": round(net_monthly_burn, 2),
-        "runwayDays": runway_days,
-        "zeroDate": zero_date,
-        "status": status,
-        "categoryBreakdown": category_breakdown,
-        "monthlySeries": monthly_series,
-        "dailyBalances": daily_balances
-    }
+    return calculate_financial_state([dict(row) for row in rows])
 
 def generate_90day_forecast(state: Dict[str, Any]) -> Dict[str, Any]:
     daily_balances = state["dailyBalances"]
-    if not daily_balances:
-        return {"historical": [], "forecast": [], "assumptions": {"monthlyIncome": 0, "monthlyExpense": 0}}
+    if not state.get("balanceAvailable") or not daily_balances:
+        return {
+            "engine": "Insufficient balance history",
+            "historical": [],
+            "forecast": [],
+            "modelBenchmarkPercent": model_metrics.get("time_series_forecaster", {}).get("forecast_accuracy_percent"),
+            "unavailableReason": "Upload a statement with observed running balances to forecast account cash.",
+            "assumptions": {
+                "monthlyIncome": state["monthlyIncome"],
+                "monthlyExpense": state["monthlyExpense"],
+            },
+        }
 
     df_d = pd.DataFrame(daily_balances)
     df_d["ds"] = pd.to_datetime(df_d["date"])
@@ -546,9 +485,9 @@ def generate_90day_forecast(state: Dict[str, Any]) -> Dict[str, Any]:
             m.fit(df_d[["ds", "y"]])
             future = m.make_future_dataframe(periods=horizon)
             fcst = m.predict(future).tail(horizon)
-            preds = np.maximum(0, fcst["yhat"].values)
-            lower = np.maximum(0, fcst["yhat_lower"].values)
-            upper = np.maximum(0, fcst["yhat_upper"].values)
+            preds = fcst["yhat"].values
+            lower = fcst["yhat_lower"].values
+            upper = fcst["yhat_upper"].values
             dates = [d.strftime("%Y-%m-%d") for d in fcst["ds"]]
         else:
             raise ValueError("Short history")
@@ -563,14 +502,14 @@ def generate_90day_forecast(state: Dict[str, Any]) -> Dict[str, Any]:
             raw_pred = model.predict(build_fourier_features(t_te))
             # Anchor smoothly to current balance
             offset = df_d["y"].iloc[-1] - raw_pred[0]
-            preds = np.maximum(0, raw_pred + offset)
-            std = max(float(np.std(df_d["y"].values)) * 0.15, state["currentBalance"] * 0.04)
+            preds = raw_pred + offset
+            std = max(float(np.std(df_d["y"].values)) * 0.15, abs(state["currentBalance"]) * 0.04)
         else:
             daily_net = (state["monthlyIncome"] - state["monthlyExpense"]) / 30.0
-            preds = np.maximum(0, state["currentBalance"] + daily_net * np.arange(1, horizon + 1))
-            std = state["currentBalance"] * 0.05
+            preds = state["currentBalance"] + daily_net * np.arange(1, horizon + 1)
+            std = abs(state["currentBalance"]) * 0.05
         spread = np.linspace(0.5, 1.6, horizon) * std
-        lower = np.maximum(0, preds - spread)
+        lower = preds - spread
         upper = preds + spread
         dates = [(last_date + timedelta(days=i + 1)).strftime("%Y-%m-%d") for i in range(horizon)]
 
@@ -587,7 +526,7 @@ def generate_90day_forecast(state: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "engine": engine,
-        "accuracyPercent": model_metrics.get("time_series_forecaster", {}).get("forecast_accuracy_percent", 97.26),
+        "modelBenchmarkPercent": model_metrics.get("time_series_forecaster", {}).get("forecast_accuracy_percent"),
         "historical": daily_balances[-30:],
         "forecast": forecast_points,
         "assumptions": {
@@ -597,7 +536,20 @@ def generate_90day_forecast(state: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 # ── FASTAPI APP ────────────────────────────────────────────────────────────
-app = FastAPI(title="CashPulse AI Financial Intelligence API", version="2.1.0")
+app = FastAPI(title="CashPulse AI Financial Intelligence API", version=VERSION)
+app.mount("/assets", StaticFiles(directory=os.path.join(BASE_DIR, "frontend", "assets")), name="assets")
+
+
+@app.exception_handler(StatementError)
+async def statement_error_handler(request: Request, exc: StatementError):
+    return JSONResponse(status_code=exc.status, content={"detail": exc.detail, "code": exc.code})
+
+
+@app.middleware("http")
+async def require_secure_statement_transport(request: Request, call_next):
+    if IS_PRODUCTION and request.url.path == "/api/upload/statement" and request.url.scheme != "https":
+        return JSONResponse(status_code=403, content={"detail": "HTTPS is required for statements.", "code": "HTTPS_REQUIRED"})
+    return await call_next(request)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -699,30 +651,34 @@ def dashboard_summary(user=Depends(get_current_user)):
         "success": True,
         "data": {
             "currentBalance": state["currentBalance"],
+            "balanceAvailable": state["balanceAvailable"],
+            "transactionCount": state["transactionCount"],
+            "periodEnd": state["periodEnd"],
             "cashRunway": {
                 "days": state["runwayDays"],
                 "status": state["status"],
                 "zeroDate": state["zeroDate"],
-                "dailyBurn": state["dailyBurn"]
+                "netDailyBurn": state["netDailyBurn"],
+                "averageDailySpending": state["averageDailySpending"],
+                "expenseCoverageDays": state["expenseCoverageDays"],
+                "riskReason": state["riskReason"],
             },
             "monthlyIncome": {
                 "amount": state["monthlyIncome"],
                 "change": state["incomeChange"],
-                "trend": "up" if state["incomeChange"] >= 0 else "down"
+                "trend": "up" if (state["incomeChange"] or 0) > 0 else "down" if (state["incomeChange"] or 0) < 0 else "flat"
             },
             "monthlyExpense": {
                 "amount": state["monthlyExpense"],
                 "change": state["expenseChange"],
-                "trend": "up" if state["expenseChange"] >= 0 else "down"
+                "trend": "up" if (state["expenseChange"] or 0) > 0 else "down" if (state["expenseChange"] or 0) < 0 else "flat"
             },
             "categoryBreakdown": state["categoryBreakdown"],
             "monthlySeries": state["monthlySeries"],
             "forecastPreview": {
                 "historical": forecast["historical"][-15:],
-                "forecast": forecast["forecast"][::5],
-                "accuracyPercent": forecast.get("accuracyPercent", 97.26)
-            },
-            "modelMetrics": model_metrics
+                "forecast": forecast["forecast"][::5]
+            }
         }
     }
 
@@ -780,7 +736,7 @@ def delete_transaction(tx_id: int, user=Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Transaction not found")
     return {"success": True, "message": "Transaction deleted"}
 
-def parse_statement_bytes(filename: str, raw_bytes: bytes) -> List[Dict[str, Any]]:
+def parse_statement_bytes(filename: str, raw_bytes: bytes, password: str = "") -> List[Dict[str, Any]]:
     ext = os.path.splitext(filename.lower())[1]
     parsed = []
 
@@ -795,6 +751,12 @@ def parse_statement_bytes(filename: str, raw_bytes: bytes) -> List[Dict[str, Any
         except ValueError:
             return 0.0
 
+    def _statement_date(value):
+        text = str(value or "").strip()
+        if re.fullmatch(r"\d{2}/\d{2}/\d{4}", text):
+            return pd.to_datetime(text, format="%d/%m/%Y", errors="coerce")
+        return pd.to_datetime(value, errors="coerce")
+
     def _find_col(col_map: Dict[str, str], exact_tokens: List[str], exclude: set) -> Optional[str]:
         for k, orig in col_map.items():
             if orig in exclude:
@@ -805,6 +767,8 @@ def parse_statement_bytes(filename: str, raw_bytes: bytes) -> List[Dict[str, Any
         return None
 
     if ext in (".csv", ".xlsx", ".xls"):
+        if ext in (".xlsx", ".xls"):
+            raw_bytes = unlock_excel(raw_bytes, password)
         df = pd.read_csv(io.BytesIO(raw_bytes)) if ext == ".csv" else pd.read_excel(io.BytesIO(raw_bytes))
         cols = {str(c).lower().strip(): c for c in df.columns}
         date_col = next((cols[k] for k in cols if "date" in k), df.columns[0])
@@ -822,13 +786,16 @@ def parse_statement_bytes(filename: str, raw_bytes: bytes) -> List[Dict[str, Any
         amt_col = _find_col(cols, ["amount", "amt", "value"], used)
 
         for _, row in df.iterrows():
-            d_val = pd.to_datetime(row.get(date_col), errors="coerce")
+            d_val = _statement_date(row.get(date_col))
             if pd.isna(d_val):
                 continue
             desc = str(row.get(desc_col, "Bank Transaction")).strip()
-            debit = _safe_float(row.get(debit_col)) if debit_col else 0.0
-            credit = _safe_float(row.get(credit_col)) if credit_col else 0.0
+            debit = abs(_safe_float(row.get(debit_col))) if debit_col else 0.0
+            credit = abs(_safe_float(row.get(credit_col))) if credit_col else 0.0
             bal = _safe_float(row.get(bal_col)) if bal_col else 0.0
+            balance_observed = bool(
+                bal_col and not pd.isna(row.get(bal_col))
+            )
             if not debit and not credit and amt_col:
                 a = _safe_float(row.get(amt_col))
                 if a >= 0:
@@ -836,15 +803,18 @@ def parse_statement_bytes(filename: str, raw_bytes: bytes) -> List[Dict[str, Any
                 else:
                     debit = abs(a)
             if credit > 0:
-                parsed.append({"date": d_val.strftime("%Y-%m-%d"), "description": desc, "amount": credit, "type": "income", "balance": bal})
+                parsed.append({"date": d_val.strftime("%Y-%m-%d"), "description": desc, "amount": credit, "type": "income", "balance": bal, "balance_observed": balance_observed})
             elif debit > 0:
-                parsed.append({"date": d_val.strftime("%Y-%m-%d"), "description": desc, "amount": debit, "type": "expense", "balance": bal})
+                parsed.append({"date": d_val.strftime("%Y-%m-%d"), "description": desc, "amount": debit, "type": "expense", "balance": bal, "balance_observed": balance_observed})
         return parsed
 
     # PDF table & text extraction (preserves Debit, Credit, and Running/Current Balance)
     extracted_text = ""
     if ext == ".pdf" and pdfplumber is not None:
-        with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
+        with pdfplumber.open(io.BytesIO(raw_bytes), password=password or None) as pdf:
+            layout_rows = extract_available_balance_statement(pdf)
+            if layout_rows is not None:
+                return layout_rows
             for page in pdf.pages:
                 tables = page.extract_tables() or []
                 for tbl in tables:
@@ -868,17 +838,23 @@ def parse_statement_bytes(filename: str, raw_bytes: bytes) -> List[Dict[str, Any
                     for row in tbl[1:]:
                         if not row or len(row) <= max(d_idx, desc_idx):
                             continue
-                        dt = pd.to_datetime(row[d_idx], errors="coerce")
+                        dt = _statement_date(row[d_idx])
                         if pd.isna(dt):
                             continue
                         desc = str(row[desc_idx] or "Bank Transaction").replace("\n", " ").strip()
-                        dr = _safe_float(row[dr_idx]) if (dr_idx is not None and dr_idx < len(row)) else 0.0
-                        cr = _safe_float(row[cr_idx]) if (cr_idx is not None and cr_idx < len(row)) else 0.0
-                        bal = _safe_float(row[bal_idx]) if (bal_idx is not None and bal_idx < len(row)) else 0.0
+                        dr = abs(_safe_float(row[dr_idx])) if (dr_idx is not None and dr_idx < len(row)) else 0.0
+                        cr = abs(_safe_float(row[cr_idx])) if (cr_idx is not None and cr_idx < len(row)) else 0.0
+                        raw_balance = row[bal_idx] if (bal_idx is not None and bal_idx < len(row)) else None
+                        bal = _safe_float(raw_balance) if raw_balance is not None else 0.0
+                        balance_observed = bool(
+                            bal_idx is not None and bal_idx < len(row)
+                            and raw_balance is not None and not pd.isna(raw_balance)
+                            and str(raw_balance).strip()
+                        )
                         if cr > 0:
-                            parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": cr, "type": "income", "balance": bal})
+                            parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": cr, "type": "income", "balance": bal, "balance_observed": balance_observed})
                         elif dr > 0:
-                            parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": dr, "type": "expense", "balance": bal})
+                            parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": dr, "type": "expense", "balance": bal, "balance_observed": balance_observed})
                 extracted_text += "\n" + (page.extract_text() or "")
         if parsed:
             return parsed
@@ -897,7 +873,7 @@ def parse_statement_bytes(filename: str, raw_bytes: bytes) -> List[Dict[str, Any
     for line in extracted_text.splitlines():
         m = line_re.search(line.strip())
         if m:
-            dt = pd.to_datetime(m.group(1), errors="coerce")
+            dt = _statement_date(m.group(1))
             if pd.isna(dt):
                 continue
             desc = m.group(2).strip()
@@ -908,14 +884,14 @@ def parse_statement_bytes(filename: str, raw_bytes: bytes) -> List[Dict[str, Any
             if len(nums) >= 3:
                 dr, cr = nums[0], nums[1]
                 if cr > 0:
-                    parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": cr, "type": "income", "balance": bal})
+                    parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": cr, "type": "income", "balance": bal, "balance_observed": True})
                 elif dr > 0:
-                    parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": dr, "type": "expense", "balance": bal})
+                    parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": dr, "type": "expense", "balance": bal, "balance_observed": True})
             else:
                 amt = nums[0]
                 tx_type = "income" if any(w in desc.lower() for w in ["cr", "credit", "deposit", "received", "raast cr"]) else "expense"
                 if amt > 0:
-                    parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": amt, "type": tx_type, "balance": bal})
+                    parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": amt, "type": tx_type, "balance": bal, "balance_observed": len(nums) >= 2})
 
     return parsed
 
@@ -924,32 +900,86 @@ async def upload_statement(
     file: UploadFile = File(...),
     bank: str = Form("HBL"),
     period: str = Form("Current statement"),
+    preview_only: bool = Form(False),
+    password: str = Form(""),
     user=Depends(get_current_user)
 ):
-    raw = await file.read()
-    parsed = parse_statement_bytes(file.filename or "statement.csv", raw)
+    raw = await file.read(10 * 1024 * 1024 + 1)
+    if len(raw) > 10 * 1024 * 1024:
+        raise StatementError(413, "FILE_TOO_LARGE", "Statement files must be at most 10 MB.")
+    filename = file.filename or "statement.csv"
+    supplied_password = password if isinstance(password, str) else ""
+    if supplied_password:
+        check_attempts(user["id"])
+    try:
+        parsed = parse_statement_bytes(filename, raw, supplied_password)
+    except PDFPasswordIncorrect:
+        if supplied_password:
+            record_failure(user["id"])
+            raise StatementError(422, "PASSWORD_INCORRECT", "The password did not open this PDF.") from None
+        raise StatementError(422, "PASSWORD_REQUIRED", "Enter the password for this statement.") from None
+    except StatementError as exc:
+        if exc.code == "PASSWORD_INCORRECT":
+            record_failure(user["id"])
+        raise
+    except PDFEncryptionError:
+        raise StatementError(422, "ENCRYPTION_UNSUPPORTED", "This PDF's encryption is not supported.") from None
+    except Exception:
+        raise StatementError(400, "FILE_DAMAGED", "The statement file could not be read.") from None
     if not parsed:
-        raise HTTPException(
-            status_code=400,
-            detail="Could not extract transactions. Please upload a valid CSV, Excel (.xlsx), text PDF, or clear statement image."
-        )
+        raise StatementError(422, "NO_TRANSACTIONS", "The file opened but no transactions could be read. Scanned PDFs may need OCR.")
+    if supplied_password:
+        clear_attempts(user["id"])
 
-    conn = get_db()
     for item in parsed:
         cat = categorize_transaction(item["description"], item["type"])
-        conn.execute(
-            "INSERT INTO transactions (user_id, transaction_date, description, amount, transaction_type, category, bank, balance) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (user["id"], item["date"], item["description"], item["amount"], item["type"], cat, bank, item.get("balance", 0.0))
-        )
-    conn.commit()
-    conn.close()
+        item["category"] = cat
+    preview = [
+        {key: item[key] for key in ("date", "description", "amount", "type", "category")}
+        for item in parsed[:10]
+    ]
+    if preview_only is True:
+        return {"success": True, "data": {
+            "status": "preview", "extractedCount": len(parsed), "bank": bank,
+            "preview": preview, "warnings": balance_warnings(parsed)
+        }}
+
+    fingerprint = hashlib.sha256(bank.encode() + b"\0" + raw).hexdigest()
+    conn = get_db()
+    try:
+        claimed = conn.execute(
+            "INSERT INTO statement_imports (user_id, fingerprint) VALUES (?, ?) "
+            "ON CONFLICT (user_id, fingerprint) DO NOTHING RETURNING fingerprint",
+            (user["id"], fingerprint)
+        ).fetchone()
+        if not claimed:
+            raise HTTPException(status_code=409, detail="This statement has already been imported.")
+        for item in parsed:
+            conn.execute(
+                "INSERT INTO transactions (user_id, transaction_date, description, amount, transaction_type, category, bank, balance, balance_observed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (user["id"], item["date"], item["description"], item["amount"], item["type"], item["category"], bank, item.get("balance", 0.0), item.get("balance_observed", False))
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
     upload_id = str(uuid.uuid4())[:8]
     upload_jobs[upload_id] = {
+        "userId": user["id"],
         "uploadId": upload_id,
         "status": "complete",
         "extractedCount": len(parsed),
         "bank": bank,
+        "preview": [
+            {
+                "date": item["date"],
+                "description": item["description"],
+                "amount": item["amount"],
+                "type": item["type"],
+                "category": item["category"],
+            }
+            for item in parsed[:10]
+        ],
         "steps": [
             {"name": "File Received", "status": "done"},
             {"name": "OCR & Layout Parsing", "status": "done"},
@@ -963,7 +993,7 @@ async def upload_statement(
 @app.get("/api/upload/status/{upload_id}")
 def upload_status(upload_id: str, user=Depends(get_current_user)):
     job = upload_jobs.get(upload_id)
-    if not job:
+    if not job or job.get("userId") != user["id"]:
         raise HTTPException(status_code=404, detail="Upload job not found")
     return {"success": True, "data": job}
 
@@ -982,6 +1012,10 @@ def get_runway(user=Depends(get_current_user)):
             "currentBalance": state["currentBalance"],
             "monthlyBurn": state["monthlyBurn"],
             "dailyBurn": state["dailyBurn"],
+            "netDailyBurn": state["netDailyBurn"],
+            "averageDailySpending": state["averageDailySpending"],
+            "expenseCoverageDays": state["expenseCoverageDays"],
+            "riskReason": state["riskReason"],
             "zeroDate": state["zeroDate"],
             "status": state["status"]
         }
@@ -1007,45 +1041,76 @@ def run_simulator(req: SimulatorReq, user=Depends(get_current_user)):
     bal = state["currentBalance"]
     base_exp = state["monthlyExpense"]
     base_inc = state["monthlyIncome"]
-    if bal <= 0 and base_exp <= 0:
-        raise HTTPException(status_code=400, detail="Upload a bank statement first to run simulations.")
+    if bal is None:
+        raise HTTPException(status_code=400, detail="Upload a statement with running balances before simulating runway.")
 
-    orig_daily_burn = max(1.0, base_exp / 30.0)
-    orig_runway = state["runwayDays"]
-
-    adj_exp = max(1000.0, base_exp * (1 + req.expenseChangePct / 100.0) + req.additionalExpense)
+    baseline = calculate_runway(bal, base_inc, base_exp)
+    adjusted_base_expense = max(0.0, base_exp * (1 + req.expenseChangePct / 100.0))
     adj_inc = max(0.0, base_inc * (1 + req.revenueChangePct / 100.0))
-    sim_daily_burn = max(1.0, adj_exp / 30.0)
-
-    # Calculate simulated runway factoring duration
+    extra_days = max(0, req.duration) * 30
     sim_bal = bal
-    sim_days = 0
+    initial_scenario_expense = adjusted_base_expense + (
+        req.additionalExpense if req.duration > 0 else 0.0
+    )
+    zero_day = 0 if bal <= 0 and adj_inc <= initial_scenario_expense else None
     orig_curve, sim_curve, labels = [], [], []
     orig_b = bal
     for d in range(1, 91):
         daily_net_orig = (base_inc - base_exp) / 30.0
-        extra_daily = (req.additionalExpense / 30.0) if d <= req.duration * 30 else 0.0
-        daily_net_sim = (adj_inc - base_exp * (1 + req.expenseChangePct / 100.0)) / 30.0 - extra_daily
-        orig_b = max(0.0, orig_b + daily_net_orig)
-        sim_bal = max(0.0, sim_bal + daily_net_sim)
+        extra_expense = req.additionalExpense if d <= extra_days else 0.0
+        daily_net_sim = (adj_inc - max(0.0, adjusted_base_expense + extra_expense)) / 30.0
+        orig_b += daily_net_orig
+        previous_sim_balance = sim_bal
+        sim_bal += daily_net_sim
         if d % 10 == 0 or d == 1:
             labels.append(f"+{d}d")
             orig_curve.append(round(orig_b, 2))
             sim_curve.append(round(sim_bal, 2))
+        if zero_day is None and daily_net_sim < 0 and previous_sim_balance > 0 and sim_bal <= 0:
+            zero_day = d
 
-    # Runway days calculation
-    effective_burn = max(1.0, (adj_exp - adj_inc) if (adj_exp > adj_inc) else adj_exp)
-    sim_runway = min(365, max(1, int(round(bal / (effective_burn / 30.0)))))
-    new_zero_date = (datetime.today() + timedelta(days=sim_runway)).strftime("%d %b %Y")
-    burn_change_pct = round(((adj_exp - base_exp) / max(base_exp, 1.0)) * 100, 1)
+    if zero_day is None and extra_days > 90 and sim_bal > 0:
+        for day in range(91, extra_days + 1):
+            daily_net_sim = (adj_inc - max(0.0, adjusted_base_expense + req.additionalExpense)) / 30.0
+            sim_bal += daily_net_sim
+            if sim_bal <= 0:
+                zero_day = day
+                break
+
+    if zero_day is not None:
+        simulated_runway = zero_day
+        simulated_status = "critical" if zero_day <= 30 else "warning" if zero_day <= 60 else "healthy"
+        new_zero_date = (datetime.today() + timedelta(days=zero_day)).date().isoformat()
+    elif adj_inc > adjusted_base_expense:
+        simulated_runway = None
+        simulated_status = "cash_flow_positive"
+        new_zero_date = None
+    elif adj_inc == adjusted_base_expense:
+        simulated_runway = None
+        simulated_status = "break_even"
+        new_zero_date = None
+    else:
+        after_extra = max(0.0, sim_bal)
+        after_extra_days = max(90, extra_days)
+        remaining_days = int(after_extra / max((adjusted_base_expense - adj_inc) / 30.0, 0.01))
+        simulated_runway = after_extra_days + remaining_days
+        simulated_status = "critical" if simulated_runway <= 30 else "warning" if simulated_runway <= 60 else "healthy"
+        new_zero_date = (datetime.today() + timedelta(days=simulated_runway)).date().isoformat()
+
+    scenario_expense = max(0.0, adjusted_base_expense + (req.additionalExpense if extra_days else 0.0))
+    scenario_net_burn = max(0.0, scenario_expense - adj_inc)
+    burn_change = round(scenario_net_burn - state["netMonthlyBurn"], 2)
+    burn_change_pct = round(burn_change / state["netMonthlyBurn"] * 100, 1) if state["netMonthlyBurn"] else None
 
     return {
         "success": True,
         "data": {
-            "originalRunway": orig_runway,
-            "simulatedRunway": sim_runway,
-            "difference": sim_runway - orig_runway,
-            "burnChange": round(adj_exp - base_exp, 2),
+            "originalRunway": baseline["runwayDays"],
+            "originalStatus": baseline["status"],
+            "simulatedRunway": simulated_runway,
+            "simulatedStatus": simulated_status,
+            "difference": simulated_runway - baseline["runwayDays"] if simulated_runway is not None and baseline["runwayDays"] is not None else None,
+            "burnChange": burn_change,
             "burnChangePct": burn_change_pct,
             "newZeroDate": new_zero_date,
             "chart": {"labels": labels, "original": orig_curve, "simulated": sim_curve}
@@ -1054,88 +1119,36 @@ def run_simulator(req: SimulatorReq, user=Depends(get_current_user)):
 
 @app.post("/api/reports/generate")
 def generate_report(req: ReportReq, user=Depends(get_current_user)):
+    report_type = req.type.strip().lower()
+    if report_type not in REPORT_TITLES:
+        raise HTTPException(status_code=400, detail=f"Unsupported report type: {report_type}")
+
+    requested_format = req.format.strip().lower()
+    if requested_format not in {"pdf", "xlsx", "excel"}:
+        raise HTTPException(status_code=400, detail=f"Unsupported report format: {requested_format}")
+
     state = compute_financial_state(user["id"])
     if not state["transactions"]:
         raise HTTPException(status_code=400, detail="Upload a bank statement before generating a report.")
 
     rep_id = str(uuid.uuid4())[:8]
-    fmt = "xlsx" if req.format.lower() in ("xlsx", "excel") else "pdf"
-    title_map = {
-        "statement_summary": "Statement Summary",
-        "transaction_analysis": "Transaction Analysis",
-        "income_expense": "Income & Expense Report",
-        "cash_flow": "90-Day Cash Flow Forecast",
-        "liquidity": "Liquidity Analysis",
-        "cash_runway": "Cash Runway Report"
-    }
-    title = f"{title_map.get(req.type, 'Financial Report')} — {datetime.today().strftime('%b %Y')}"
-    safe_report_type = re.sub(r"[^a-z0-9_-]+", "_", req.type.lower()).strip("_") or "report"
+    fmt = "xlsx" if requested_format in {"xlsx", "excel"} else "pdf"
+    report_date = datetime.today().date()
+    forecast = generate_90day_forecast(state) if report_type == "cash_flow" else {}
+    report_model = build_report_model(report_type, state, forecast, user, report_date)
+    title = report_model["title"]
+    safe_report_type = re.sub(r"[^a-z0-9_-]+", "_", report_type).strip("_")
     filename = f"cashpulse_{safe_report_type}_{rep_id}.{fmt}"
     fpath = os.path.join(REPORTS_DIR, filename)
 
-    if fmt == "pdf" and SimpleDocTemplate is not None:
-        doc = SimpleDocTemplate(fpath, pagesize=A4)
-        styles = getSampleStyleSheet()
-        elements = [
-            Paragraph(f"<b>CashPulse AI — {title}</b>", styles["Title"]),
-            Paragraph(f"Prepared for: {user['name']} ({user['role']}) | Generated: {datetime.today().strftime('%d %b %Y')}", styles["Normal"]),
-            Spacer(1, 14),
-        ]
-        summary_data = [
-            ["Metric", "Value"],
-            ["Current Balance", f"PKR {state['currentBalance']:,.0f}"],
-            ["Avg Monthly Income", f"PKR {state['monthlyIncome']:,.0f}"],
-            ["Avg Monthly Expense", f"PKR {state['monthlyExpense']:,.0f}"],
-            ["Cash Runway", f"{state['runwayDays']} days (Zero by {state['zeroDate']})"],
-            ["Daily Burn Rate", f"PKR {state['dailyBurn']:,.0f}/day"],
-            ["AI Forecast Accuracy", f"{model_metrics.get('time_series_forecaster', {}).get('forecast_accuracy_percent', 97.26)}%"],
-        ]
-        t = Table(summary_data, colWidths=[220, 260])
-        t.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#4f46e5")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
-            ("PADDING", (0, 0), (-1, -1), 8),
-        ]))
-        elements.append(t)
-        elements.append(Spacer(1, 16))
-        elements.append(Paragraph("<b>Expense Breakdown by Category</b>", styles["Heading2"]))
-        cat_rows = [["Category", "Total (PKR)", "Share (%)"]] + [
-            [c["category"], f"PKR {c['amount']:,.0f}", f"{c['percent']}%"] for c in state["categoryBreakdown"]
-        ]
-        t2 = Table(cat_rows, colWidths=[180, 160, 140])
-        t2.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
-            ("PADDING", (0, 0), (-1, -1), 6),
-        ]))
-        elements.append(t2)
-        doc.build(elements)
-    elif fmt == "xlsx" and openpyxl is not None:
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Executive Summary"
-        ws.append(["CashPulse Financial Intelligence Report", title])
-        ws.append(["Metric", "Value"])
-        for k, v in [
-            ("Current Balance (PKR)", state["currentBalance"]),
-            ("Monthly Income (PKR)", state["monthlyIncome"]),
-            ("Monthly Expense (PKR)", state["monthlyExpense"]),
-            ("Cash Runway (Days)", state["runwayDays"]),
-            ("Zero Balance Date", state["zeroDate"]),
-        ]:
-            ws.append([k, v])
-        ws2 = wb.create_sheet("Transactions")
-        ws2.append(["Date", "Description", "Category", "Type", "Amount (PKR)", "Bank"])
-        for tx in state["transactions"]:
-            ws2.append([tx["transaction_date"], tx["description"], tx["category"], tx["transaction_type"], tx["amount"], tx["bank"]])
-        wb.save(fpath)
+    if fmt == "pdf":
+        if SimpleDocTemplate is None:
+            raise HTTPException(status_code=503, detail="PDF report support is not installed.")
+        render_pdf(report_model, fpath)
     else:
-        with open(fpath, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"title": title, "summary": state}, indent=2))
+        if openpyxl is None:
+            raise HTTPException(status_code=503, detail="Excel report support is not installed.")
+        render_xlsx(report_model, fpath)
 
     size_kb = max(1, round(os.path.getsize(fpath) / 1024, 1))
     stored_path = fpath
@@ -1146,7 +1159,7 @@ def generate_report(req: ReportReq, user=Depends(get_current_user)):
     conn = get_db()
     conn.execute(
         "INSERT INTO reports (id, user_id, title, report_type, format, file_path, file_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (rep_id, user["id"], title, req.type, fmt, stored_path, f"{size_kb} KB")
+        (rep_id, user["id"], title, report_type, fmt, stored_path, f"{size_kb} KB")
     )
     conn.commit()
     conn.close()
@@ -1210,14 +1223,17 @@ def chat_with_assistant(req: ChatReq, user: Optional[Dict[str, Any]] = Depends(g
         "current_balance": state["currentBalance"],
         "monthly_income": state["monthlyIncome"],
         "monthly_expense": state["monthlyExpense"],
-        "net_monthly_cashflow": round(state["monthlyIncome"] - state["monthlyExpense"], 2),
-        "daily_burn": state["dailyBurn"],
+        "net_monthly_cashflow": state["netMonthlyCashFlow"],
+        "daily_burn": state["netDailyBurn"],
+        "average_daily_spending": state["averageDailySpending"],
         "runway_days": state["runwayDays"],
+        "runway_status": state["status"],
+        "expense_coverage_days": state["expenseCoverageDays"],
         "zero_date": state["zeroDate"],
-        "forecast_30d": fc[29]["projectedBalance"] if len(fc) >= 30 else state["currentBalance"],
-        "forecast_60d": fc[59]["projectedBalance"] if len(fc) >= 60 else state["currentBalance"],
-        "forecast_90d": fc[89]["projectedBalance"] if len(fc) >= 90 else state["currentBalance"],
-        "top_categories": state["categoryBreakdown"]
+        "forecast_30d": fc[29]["projectedBalance"] if len(fc) >= 30 else None,
+        "forecast_60d": fc[59]["projectedBalance"] if len(fc) >= 60 else None,
+        "forecast_90d": fc[89]["projectedBalance"] if len(fc) >= 90 else None,
+        "top_categories": [row for row in state["categoryBreakdown"] if not row.get("isTotal")]
     }
 
     res = chatbot_engine.respond(
@@ -1312,6 +1328,7 @@ def clear_user_data(user=Depends(get_current_user)):
     for r in rep_rows:
         delete_report_file(r["file_path"])
     conn.execute("DELETE FROM transactions WHERE user_id = ?", (user["id"],))
+    conn.execute("DELETE FROM statement_imports WHERE user_id = ?", (user["id"],))
     conn.execute("DELETE FROM reports WHERE user_id = ?", (user["id"],))
     conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user["id"],))
     conn.commit()
@@ -1329,6 +1346,7 @@ def delete_account(req: DeleteAccountReq, user=Depends(get_current_user)):
     for r in rep_rows:
         delete_report_file(r["file_path"])
     conn.execute("DELETE FROM transactions WHERE user_id = ?", (user["id"],))
+    conn.execute("DELETE FROM statement_imports WHERE user_id = ?", (user["id"],))
     conn.execute("DELETE FROM reports WHERE user_id = ?", (user["id"],))
     conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user["id"],))
     conn.execute("DELETE FROM users WHERE id = ?", (user["id"],))
@@ -1346,7 +1364,7 @@ def system_info():
         "success": True,
         "data": {
             "appName": "CashPulse",
-            "version": "v2.1.0",
+            "version": f"v{VERSION}",
             "releaseDate": "2026",
             "stack": "FastAPI + PostgreSQL/SQLite + Scikit-learn + Prophet-Compatible Time-Series + Chart.js",
             "database": "Supabase PostgreSQL — Connected" if DATABASE_URL else "SQLite (cashpulse.db) — Connected",

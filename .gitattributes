@@ -1,0 +1,9 @@
+# Preserve byte offsets and contents in generated documents and model files.
+*.pdf binary
+*.xls binary
+*.xlsx binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.joblib binary
+*.pkl binary

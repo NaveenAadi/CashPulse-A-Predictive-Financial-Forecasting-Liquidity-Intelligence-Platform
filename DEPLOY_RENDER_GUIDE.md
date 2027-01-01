@@ -15,9 +15,11 @@ CashPulse runs as a Python/FastAPI web service on Render. For persistent product
 If creating a service without the Blueprint, use:
 
 - **Runtime:** Python 3
-- **Build command:** `pip install -r requirements-training.txt && python ml/train_models.py && python chatbot/train_chatbot.py`
+- **Build command:** `python -m pip install -r requirements.txt && python scripts/verify_release.py && python -m unittest discover -s tests -p "test_*.py"`
 - **Start command:** `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
 - **Health-check path:** `/api/health`
+
+The build verifies the committed models against the pinned scikit-learn version and known predictions. Model training remains a separate local task.
 
 Set `CASHPULSE_ENV=production`, `CASHPULSE_SECRET`, `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, and `SUPABASE_REPORTS_BUCKET` in the Render service's **Environment** settings. See [SUPABASE_SETUP.md](SUPABASE_SETUP.md) for where each value comes from. Use `SUPABASE_SERVICE_ROLE_KEY` only when using a legacy key instead of `SUPABASE_SECRET_KEY`.
 

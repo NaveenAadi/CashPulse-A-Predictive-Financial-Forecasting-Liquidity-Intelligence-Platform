@@ -1,11 +1,13 @@
 import os
 import re
 import sqlite3
-from datetime import datetime, timedelta
 from typing import Dict, Any, Optional, Tuple
 import joblib
 import numpy as np
-import pandas as pd
+try:
+    from backend.financial import calculate_financial_state, calculate_runway
+except ImportError:
+    from financial import calculate_financial_state, calculate_runway
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL_PATH = os.path.join(BASE_DIR, "models", "chatbot_intent_model.joblib")
@@ -74,8 +76,30 @@ def extract_entities(text: str) -> Dict[str, Any]:
 
     return entities
 
-def fmt_pkr(amount: float) -> str:
+def fmt_pkr(amount: Optional[float]) -> str:
+    if amount is None:
+        return "Unavailable"
     return f"PKR {round(float(amount)):,}"
+
+
+def _runway_label(profile: Dict[str, Any], days: Optional[int] = None) -> str:
+    status = profile.get("runway_status")
+    if status == "cash_flow_positive":
+        coverage = profile.get("expense_coverage_days")
+        return f"Cash-flow positive; {coverage} days expense cover if income stopped" if coverage is not None else "Cash-flow positive; expense cover unavailable"
+    if status == "unavailable":
+        return "Runway unavailable: no observed current balance"
+    value = profile.get("runway_days") if days is None else days
+    return f"{value} days" if value is not None else "Runway unavailable"
+
+
+def _scenario_runway(balance: Optional[float], income: float, expense: float) -> Dict[str, Any]:
+    result = calculate_runway(balance, income, expense)
+    return {
+        "runway_status": result["status"],
+        "runway_days": result["runwayDays"],
+        "expense_coverage_days": result["expenseCoverageDays"],
+    }
 
 def load_user_financial_profile(
     db_path: Optional[str] = None,
@@ -103,33 +127,26 @@ def load_user_financial_profile(
         conn.close()
 
         if rows:
-            df = pd.DataFrame([dict(r) for r in rows])
-            df["date"] = pd.to_datetime(df["transaction_date"], errors="coerce")
-            df["ym"] = df["date"].dt.to_period("M").astype(str)
-            monthly = df.groupby(["ym", "transaction_type"])["amount"].sum().unstack(fill_value=0.0)
-            avg_inc = float(monthly.get("income", pd.Series([0])).tail(3).mean())
-            avg_exp = float(monthly.get("expense", pd.Series([0])).tail(3).mean())
-            cur_bal = float(df["balance"].iloc[-1]) if (df["balance"] > 0).any() else max(0.0, avg_inc - avg_exp)
-            net_monthly = avg_inc - avg_exp
-            runway_days = min(365, max(1, int(round(cur_bal / max(avg_exp / 30.0, 1.0)))))
-            exp_df = df[df["transaction_type"] == "expense"]
-            tot_exp = float(exp_df["amount"].sum()) or 1.0
+            state = calculate_financial_state([dict(row) for row in rows])
             top_cats = [
-                {"category": str(c), "amount": round(float(v), 2), "percent": round(float(v) / tot_exp * 100, 1)}
-                for c, v in exp_df.groupby("category")["amount"].sum().sort_values(ascending=False).head(4).items()
+                item for item in state["categoryBreakdown"]
+                if not item.get("isTotal")
             ]
             return {
                 "user_name": resolved_name,
-                "current_balance": round(cur_bal, 2),
-                "monthly_income": round(avg_inc, 2),
-                "monthly_expense": round(avg_exp, 2),
-                "net_monthly_cashflow": round(net_monthly, 2),
-                "daily_burn": round(avg_exp / 30.0, 2),
-                "runway_days": runway_days,
-                "zero_date": (datetime.today() + timedelta(days=runway_days)).strftime("%d %b %Y"),
-                "forecast_30d": round(max(0.0, cur_bal + net_monthly), 2),
-                "forecast_60d": round(max(0.0, cur_bal + net_monthly * 2), 2),
-                "forecast_90d": round(max(0.0, cur_bal + net_monthly * 3), 2),
+                "current_balance": state["currentBalance"],
+                "monthly_income": state["monthlyIncome"],
+                "monthly_expense": state["monthlyExpense"],
+                "net_monthly_cashflow": state["netMonthlyCashFlow"],
+                "daily_burn": state["netDailyBurn"],
+                "average_daily_spending": state["averageDailySpending"],
+                "runway_days": state["runwayDays"],
+                "runway_status": state["status"],
+                "expense_coverage_days": state["expenseCoverageDays"],
+                "zero_date": state["zeroDate"],
+                "forecast_30d": None,
+                "forecast_60d": None,
+                "forecast_90d": None,
                 "top_categories": top_cats
             }
 
@@ -143,22 +160,20 @@ def load_user_financial_profile(
 
     return {
         "user_name": resolved_name,  # Empty string if guest -> no hardcoded student name!
-        "current_balance": 1976000.0,
-        "monthly_income": 1560000.0,
-        "monthly_expense": 1480000.0,
-        "net_monthly_cashflow": 80000.0,
-        "daily_burn": 49333.0,
-        "runway_days": 40,
-        "zero_date": (datetime.today() + timedelta(days=40)).strftime("%d %b %Y"),
-        "forecast_30d": 2056000.0,
-        "forecast_60d": 2136000.0,
-        "forecast_90d": 2216000.0,
-        "top_categories": [
-            {"category": "Salary", "amount": 520000.0, "percent": 35.1},
-            {"category": "Supplier", "amount": 380000.0, "percent": 25.7},
-            {"category": "Rent", "amount": 180000.0, "percent": 12.2},
-            {"category": "Utilities", "amount": 115000.0, "percent": 7.8}
-        ]
+        "current_balance": None,
+        "monthly_income": 0.0,
+        "monthly_expense": 0.0,
+        "net_monthly_cashflow": 0.0,
+        "daily_burn": 0.0,
+        "average_daily_spending": 0.0,
+        "runway_days": None,
+        "runway_status": "unavailable",
+        "expense_coverage_days": None,
+        "zero_date": None,
+        "forecast_30d": None,
+        "forecast_60d": None,
+        "forecast_90d": None,
+        "top_categories": [],
     }
 
 
@@ -248,17 +263,17 @@ class CashPulseChatbot:
         # Higher confidence threshold prevents forcing unrelated questions into wrong templates
         if confidence < 0.45 or intent == "out_of_scope":
             reply = (
-                "Main sirf **CashPulse Financial Intelligence** aur aap ke account data mein madad kar sakta hun. "
+                "Main **CashPulse** aur aap ke account ke cash-flow data mein madad kar sakta hun. "
                 "Aap mujh se yeh pooch sakte hain:\n"
                 "• Bank statement upload, transactions edit, ya PDF/Excel report download guide\n"
                 "• Mera current balance, profit/loss, burn rate, ya Cash Runway\n"
-                "• 90-day AI forecast aur top expenses\n"
+                "• 90-day cash forecast aur top expenses\n"
                 "• Employee hire ya remove karne ka profit/loss impact (e.g., '80k salary wala employee remove karun to kitna faida hoga?')"
                 if urdu else
-                "I'm specialized in **CashPulse Financial Intelligence** and your account data. You can ask me about:\n"
+                "I can help with **CashPulse** and your account's cash-flow data. You can ask me about:\n"
                 "• Uploading bank statements, managing transactions, or downloading PDF/Excel reports\n"
                 "• Your live balance, monthly profit/loss, burn rate, or Cash Runway\n"
-                "• Your 90-day AI forecast & top expense categories\n"
+                "• Your 90-day cash forecast and top expense categories\n"
                 "• Hiring or removing employees, cutting costs, or What-If scenarios (e.g., 'What if I remove 1 employee at 80k?')"
             )
             return {
@@ -282,16 +297,16 @@ class CashPulseChatbot:
         bal = p["current_balance"]
         inc = p["monthly_income"]
         exp = p["monthly_expense"]
-        net = inc - exp
-        runway = p["runway_days"]
+        net = p.get("net_monthly_cashflow", inc - exp)
+        runway_label = _runway_label(p)
         name_part = f" {p['user_name']}" if p.get("user_name") else ""
 
         if intent == "greeting":
             return (
-                f"Assalam-o-Alaikum{name_part}! Main CashPulse AI Assistant hun. "
+                f"Assalam-o-Alaikum{name_part}! Main CashPulse assistant hun. "
                 "Aap mujh se web app guide, bank statement upload, cash runway, 90-day forecast, ya employee hire/remove karne ka profit/loss pooch sakte hain."
                 if urdu else
-                f"Hello{name_part}! I'm your CashPulse AI Financial Assistant. "
+                f"Hello{name_part}! I'm your CashPulse financial assistant. "
                 "Ask me about using the platform, uploading statements, your Cash Runway, 90-day forecast, or simulating hiring/removing staff."
             )
 
@@ -308,14 +323,14 @@ class CashPulseChatbot:
                 "1. Left sidebar mein **Upload Statement** kholein.\n"
                 "2. Apna bank select karein (**HBL, Meezan Bank, Bank Alfalah, ya UBL**).\n"
                 "3. File drop karein: **CSV, Excel (.xlsx), Text PDF, ya clear Scanned Image (JPG/PNG)**.\n"
-                "4. **Upload, Parse & Categorize with AI** click karein.\n"
+                "4. **Upload and parse statement** par click karein.\n"
                 "*Tip:* Agar scan dhundla ho aur OCR fail ho to bank app se CSV/Excel export kar ke upload karein."
                 if urdu else
                 "How to upload your bank statement:\n"
                 "1. Open **Upload Statement** from the left sidebar.\n"
                 "2. Choose your bank (**HBL, Meezan Bank, Bank Alfalah, or UBL**).\n"
                 "3. Drop your file (**CSV, Excel .xlsx, Text PDF, or clear JPG/PNG**).\n"
-                "4. Click **Upload, Parse & Categorize with AI**.\n"
+                "4. Click **Upload and parse statement**.\n"
                 "*Tip:* If a blurry photo fails OCR, upload the bank's native CSV/Excel export."
             )
 
@@ -323,13 +338,13 @@ class CashPulseChatbot:
             return (
                 "Transactions manage karne ka tarika:\n"
                 "• **View / Search:** Sidebar mein **Transactions** tab kholein aur search bar, date, type (Income/Expense), ya category filter use karein.\n"
-                "• **Add Manual Entry:** Upar **Add Transaction** button click karein (category khali chhor dein to AI khud categorize kar dega).\n"
+                "• **Add Manual Entry:** Upar **Add Transaction** button click karein (category khali chhor dein to description se category assign hogi).\n"
                 "• **Edit / Delete:** Har row ke right side par **Pencil (Edit)** aur **Trash (Delete)** buttons maujood hain.\n"
                 "• **Export:** **Export CSV** button se poora ledger Excel mein save kar lein."
                 if urdu else
                 "How to manage your transactions in CashPulse:\n"
                 "• **Search & Filter:** Go to **Transactions** in the sidebar and filter by keyword, date, type, or category.\n"
-                "• **Add Entry:** Click **Add Transaction** (leave category blank for automatic AI categorization).\n"
+                "• **Add Entry:** Click **Add Transaction** (leave category blank to assign one from the description).\n"
                 "• **Edit or Delete:** Use the **Pencil** or **Trash** icons on the right side of any row.\n"
                 "• **Export:** Click **Export CSV** to download your full ledger."
             )
@@ -338,13 +353,13 @@ class CashPulseChatbot:
             return (
                 "CA-style PDF ya Excel report download karne ka tarika:\n"
                 "1. Sidebar mein **Reports & Export** tab par jayein.\n"
-                "2. **Report Type** select karein (Statement Summary, 90-Day Forecast, Income & Expense, Liquidity, ya Cash Runway).\n"
+                "2. **Report Type** select karein (Statement Summary, Transaction Analysis, Income & Expense, 90-Day Forecast, Liquidity, ya Cash Runway).\n"
                 "3. **Export Format** mein **PDF (.pdf)** ya **Excel (.xlsx)** choose karein.\n"
                 "4. **Generate & Save Report** par click karein — neeche history list mein **Download** button aa jayega."
                 if urdu else
                 "How to generate and download CA-style reports:\n"
                 "1. Open **Reports & Export** from the sidebar.\n"
-                "2. Pick a **Report Type** (Statement Summary, 90-Day Forecast, Income & Expense, Liquidity, or Cash Runway).\n"
+                "2. Pick a **Report Type** (Statement Summary, Transaction Analysis, Income & Expense, 90-Day Forecast, Liquidity, or Cash Runway).\n"
                 "3. Select **PDF (.pdf)** or **Excel (.xlsx)**.\n"
                 "4. Click **Generate & Save Report**, then hit **Download** from your report history."
             )
@@ -355,7 +370,7 @@ class CashPulseChatbot:
                 "• **Dashboard:** Live balance, Cash Runway clock, aur monthly charts.\n"
                 "• **Upload Statement:** Apni bank statement upload karein (pehle upload karne par hi dashboard populate hoga).\n"
                 "• **Transactions:** Manual entries add/edit/delete aur filter karein.\n"
-                "• **90-Day Forecast & Cash Runway:** Agle 90 din ki AI prediction aur survival timer.\n"
+                "• **90-Day Forecast & Cash Runway:** Agle 90 din ke cash projections aur runway estimate.\n"
                 "• **What-If Simulator:** Hiring, expense cuts, ya revenue changes test karein.\n"
                 "• **Reports & Export:** PDF aur Excel reports download karein."
                 if urdu else
@@ -363,7 +378,7 @@ class CashPulseChatbot:
                 "• **Dashboard:** Live balance, Cash Runway clock, and monthly analytics.\n"
                 "• **Upload Statement:** Import your bank statement first to populate all charts.\n"
                 "• **Transactions:** Search, add, edit, or delete entries.\n"
-                "• **90-Day Forecast & Cash Runway:** AI projections and survival timer.\n"
+                "• **90-Day Forecast & Cash Runway:** Cash projections and runway estimate.\n"
                 "• **What-If Simulator:** Test hiring, cost cuts, or revenue changes.\n"
                 "• **Reports & Export:** Download CA-style PDF and Excel reports."
             )
@@ -385,32 +400,64 @@ class CashPulseChatbot:
             )
 
         if intent == "check_cash_runway":
-            risk = "HIGH RISK (Critical)" if runway <= 30 else ("MODERATE (Needs Attention)" if runway <= 60 else "HEALTHY (Stable)")
+            if p.get("runway_status") == "cash_flow_positive":
+                coverage = p.get("expense_coverage_days")
+                coverage_en = f"{coverage} days if income stopped" if coverage is not None else "unavailable"
+                coverage_ur = f"aamdani rukne par {coverage} din" if coverage is not None else "dastyab nahin"
+                return (
+                    f"Aap ka monthly cash flow **positive** hai. Zero-balance date project nahin ki ja rahi.\n"
+                    f"• **Expense cover:** {coverage_ur}\n"
+                    f"• **Average daily spending:** {fmt_pkr(p.get('average_daily_spending'))}/day"
+                    if urdu else
+                    f"Your monthly cash flow is **positive**; no zero-balance date is projected.\n"
+                    f"• **Expense cover:** {coverage_en}\n"
+                    f"• **Average daily spending:** {fmt_pkr(p.get('average_daily_spending'))}/day"
+                )
+            if p.get("runway_status") == "unavailable":
+                return (
+                    "Current bank balance dastyab nahin, is liye cash runway calculate nahin ho sakta."
+                    if urdu else
+                    "Cash Runway is unavailable because the ledger has no observed bank balance."
+                )
+            risk = {
+                "critical": "High risk",
+                "warning": "Needs attention",
+                "healthy": "Stable",
+                "unavailable": "Unavailable",
+            }.get(p.get("runway_status"), "Not calculated")
             return (
-                f"Aap ka **Cash Runway (Survival Timer)**:\n"
-                f"• **Remaining Runway:** {runway} days\n"
-                f"• **Daily Burn Rate:** {fmt_pkr(p['daily_burn'])}/day\n"
-                f"• **Estimated Zero Balance Date:** {p['zero_date']}\n"
-                f"• **Liquidity Risk Level:** {risk}"
+                f"Aap ka **Cash runway**:\n"
+                f"• **Remaining Runway:** {runway_label}\n"
+                f"• **Net daily burn:** {fmt_pkr(p['daily_burn'])}/day\n"
+                f"• **Average daily spending:** {fmt_pkr(p.get('average_daily_spending'))}/day\n"
+                f"• **Estimated zero-balance date:** {p['zero_date'] or 'Not projected'}\n"
+                f"• **Risk status:** {risk}"
                 if urdu else
-                f"Your **Cash Runway (Survival Timer)**:\n"
-                f"• **Remaining Runway:** {runway} days\n"
-                f"• **Daily Burn Rate:** {fmt_pkr(p['daily_burn'])}/day\n"
-                f"• **Estimated Zero Balance Date:** {p['zero_date']}\n"
-                f"• **Liquidity Risk Level:** {risk}"
+                f"Your **Cash runway**:\n"
+                f"• **Remaining Runway:** {runway_label}\n"
+                f"• **Net daily burn:** {fmt_pkr(p['daily_burn'])}/day\n"
+                f"• **Average daily spending:** {fmt_pkr(p.get('average_daily_spending'))}/day\n"
+                f"• **Estimated zero-balance date:** {p['zero_date'] or 'Not projected'}\n"
+                f"• **Risk status:** {risk}"
             )
 
         if intent == "check_forecast":
+            if any(p.get(f"forecast_{day}d") is None for day in (30, 60, 90)):
+                return (
+                    "90-day forecast ke liye observed running balance wali statement darkar hai."
+                    if urdu else
+                    "A 90-day forecast needs statement history with observed running balances."
+                )
             trend = "behtar (upward)" if p["forecast_90d"] >= bal else "kam (downward)"
             return (
-                f"Aap ka **90-Day AI Cash Flow Forecast**:\n"
+                f"Aap ka **90-Day Cash Flow Forecast**:\n"
                 f"• **Aaj:** {fmt_pkr(bal)}\n"
                 f"• **30 Din Baad:** {fmt_pkr(p['forecast_30d'])}\n"
                 f"• **60 Din Baad:** {fmt_pkr(p['forecast_60d'])}\n"
                 f"• **90 Din Baad:** {fmt_pkr(p['forecast_90d'])}\n"
                 f"Overall cash flow trend **{trend}** hai."
                 if urdu else
-                f"Your **90-Day AI Cash Flow Forecast**:\n"
+                f"Your **90-Day Cash Flow Forecast**:\n"
                 f"• **Today:** {fmt_pkr(bal)}\n"
                 f"• **After 30 Days:** {fmt_pkr(p['forecast_30d'])}\n"
                 f"• **After 60 Days:** {fmt_pkr(p['forecast_60d'])}\n"
@@ -421,53 +468,53 @@ class CashPulseChatbot:
             cats = p.get("top_categories", [])
             lines = "\n".join([f"• **{c['category']}:** {fmt_pkr(c['amount'])} ({c['percent']}%)" for c in cats])
             return (
-                f"Aap ke sab se baray expense categories:\n{lines}"
+                f"Observed expense totals by category:\n{lines}"
                 if urdu else
-                f"Your top monthly expense categories:\n{lines}"
+                f"Observed expense totals by category:\n{lines}"
             )
 
         if intent == "remove_employee_simulation":
-            used_default = ent["amount"] is None
-            per_emp = ent["amount"] if ent["amount"] else 100000.0
+            if ent["amount"] is None or ent["amount"] <= 0:
+                return "Employee ki monthly salary batayein taa-ke sahi calculation ho." if urdu else "Please provide the employee's monthly salary so I can calculate this accurately."
+            if bal is None:
+                return "Current bank balance dastyab nahin; runway impact calculate nahin ho sakta." if urdu else "Runway impact is unavailable because no current bank balance was observed."
+            per_emp = ent["amount"]
             cnt = ent["count"]
             months = ent["months"]
             saved_monthly = per_emp * cnt
-            new_exp = max(1000.0, exp - saved_monthly)
+            new_exp = max(0.0, exp - saved_monthly)
             new_net = inc - new_exp
             total_saved = saved_monthly * months
-            new_runway = min(365, max(1, int(round(bal / max(new_exp / 30.0, 1.0)))))
-            runway_diff = new_runway - runway
-            note_ur = "\n*Note:* Aap ne salary mention nahi ki thi, is liye average **PKR 100,000/month** assume kiya gaya hai. Exact calculation ke liye salary likhein (e.g., *'80k wala employee remove karun to?'*)." if used_default else ""
-            note_en = "\n*Note:* No salary was specified, so an estimated **PKR 100,000/month** was used. Include the exact salary (e.g., *'remove 1 employee at 80k'*) for exact figures." if used_default else ""
+            new_runway = _scenario_runway(bal, inc, new_exp)
             return (
                 f"**Employee Removal / Cost Saving Analysis** ({cnt} employee @ {fmt_pkr(per_emp)}/month, {months} months):\n"
                 f"• **Monthly Payroll Saving:** +{fmt_pkr(saved_monthly)}/month ({months}-month total saving: **{fmt_pkr(total_saved)}**)\n"
                 f"• **Monthly Expense:** {fmt_pkr(exp)} → **{fmt_pkr(new_exp)}**\n"
                 f"• **Monthly Net Profit/Loss:** {'+' if net>=0 else '-'}{fmt_pkr(abs(net))} → **{'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}**\n"
-                f"• **Cash Runway Gain:** {runway} days → **{new_runway} days** ({runway_diff:+d} days)\n"
-                f"• **Verdict:** Is decision se aap ka monthly profit **{fmt_pkr(saved_monthly)}** barh jayega aur cash runway **{abs(runway_diff)} din** extend hoga.{note_ur}"
+                f"• **Cash Runway:** {runway_label} → **{_runway_label(new_runway)}**\n"
+                f"• **Verdict:** Is change se monthly cash flow **{fmt_pkr(saved_monthly)}** improve hota hai."
                 if urdu else
                 f"**Employee Removal / Cost Saving Analysis** ({cnt} employee(s) @ {fmt_pkr(per_emp)}/month for {months} months):\n"
                 f"• **Monthly Payroll Saving:** +{fmt_pkr(saved_monthly)}/month ({months}-month total saving: **{fmt_pkr(total_saved)}**)\n"
                 f"• **Monthly Expense:** {fmt_pkr(exp)} → **{fmt_pkr(new_exp)}**\n"
                 f"• **Monthly Net Profit/Loss:** {'+' if net>=0 else '-'}{fmt_pkr(abs(net))} → **{'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}**\n"
-                f"• **Cash Runway Gain:** {runway} days → **{new_runway} days** ({runway_diff:+d} days)\n"
-                f"• **Recommendation:** Removing this payroll cost improves monthly cash flow by **{fmt_pkr(saved_monthly)}** and extends your runway by **{abs(runway_diff)} days**.{note_en}"
+                f"• **Cash Runway:** {runway_label} → **{_runway_label(new_runway)}**\n"
+                f"• **Recommendation:** Removing this payroll cost improves monthly cash flow by **{fmt_pkr(saved_monthly)}**."
             )
 
         if intent == "hire_employee_simulation":
-            used_default = ent["amount"] is None
-            per_emp = ent["amount"] if ent["amount"] else 100000.0
+            if ent["amount"] is None or ent["amount"] <= 0:
+                return "Employee ki monthly salary batayein taa-ke sahi calculation ho." if urdu else "Please provide the employee's monthly salary so I can calculate this accurately."
+            if bal is None:
+                return "Current bank balance dastyab nahin; runway impact calculate nahin ho sakta." if urdu else "Runway impact is unavailable because no current bank balance was observed."
+            per_emp = ent["amount"]
             cnt = ent["count"]
             months = ent["months"]
             added_monthly = per_emp * cnt
             new_exp = exp + added_monthly
             new_net = inc - new_exp
             total_cost = added_monthly * months
-            new_runway = min(365, max(1, int(round(bal / max(new_exp / 30.0, 1.0)))))
-            runway_diff = new_runway - runway
-            note_ur = "\n*Note:* Exact salary mention nahi ki gayi thi, is liye **PKR 100,000/month** assume kiya gaya hai." if used_default else ""
-            note_en = "\n*Note:* No salary was specified, so **PKR 100,000/month** was assumed." if used_default else ""
+            new_runway = _scenario_runway(bal, inc, new_exp)
             verdict_ur = (
                 f"Aap **monthly PROFIT ({fmt_pkr(new_net)}/month)** mein rahenge — aap yeh hiring afford kar sakte hain."
                 if new_net >= 0 else
@@ -482,14 +529,14 @@ class CashPulseChatbot:
                 f"**Employee Hiring Impact Analysis** ({cnt} employee @ {fmt_pkr(per_emp)}/month, {months} months):\n"
                 f"• **Additional Payroll Cost:** +{fmt_pkr(added_monthly)}/month ({months}-month total: {fmt_pkr(total_cost)})\n"
                 f"• **Monthly Net Profit/Loss:** {'+' if net>=0 else '-'}{fmt_pkr(abs(net))} → **{'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}**\n"
-                f"• **Cash Runway Impact:** {runway} days → **{new_runway} days** ({runway_diff:+d} days)\n"
-                f"• **Verdict:** {verdict_ur}{note_ur}"
+                f"• **Cash Runway:** {runway_label} → **{_runway_label(new_runway)}**\n"
+                f"• **Verdict:** {verdict_ur}"
                 if urdu else
                 f"**Employee Hiring Impact Analysis** ({cnt} employee(s) @ {fmt_pkr(per_emp)}/month for {months} months):\n"
                 f"• **Additional Payroll Cost:** +{fmt_pkr(added_monthly)}/month ({months}-month total: {fmt_pkr(total_cost)})\n"
                 f"• **Monthly Net Profit/Loss:** {'+' if net>=0 else '-'}{fmt_pkr(abs(net))} → **{'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}**\n"
-                f"• **Cash Runway Impact:** {runway} days → **{new_runway} days** ({runway_diff:+d} days)\n"
-                f"• **Recommendation:** {verdict_en}{note_en}"
+                f"• **Cash Runway:** {runway_label} → **{_runway_label(new_runway)}**\n"
+                f"• **Recommendation:** {verdict_en}"
             )
 
         if intent == "what_if_expense_simulation":
@@ -499,51 +546,69 @@ class CashPulseChatbot:
             months = ent["months"]
 
             if is_rev:
-                delta = (inc * ent["percent"] / 100.0) if ent["percent"] else (ent["amount"] or 150000.0)
+                if ent["percent"] is None and ent["amount"] is None:
+                    return "Income mein kitni PKR ya percent tabdeeli hogi?" if urdu else "Specify the income change as a PKR amount or percentage."
+                delta = (inc * ent["percent"] / 100.0) if ent["percent"] is not None else ent["amount"]
                 is_drop = any(w in words for w in {"drop", "drops", "fall", "falls", "decrease", "kam", "down", "less"})
                 new_inc = max(0.0, inc - delta) if is_drop else (inc + delta)
                 new_net = new_inc - exp
+                scenario = _runway_label(_scenario_runway(bal, new_inc, exp))
                 return (
                     f"**Revenue What-If Result** ({'-' if is_drop else '+'}{fmt_pkr(delta)}/month):\n"
                     f"• **New Monthly Income:** {fmt_pkr(new_inc)}\n"
-                    f"• **New Monthly Profit/Loss:** {'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}"
+                    f"• **New Monthly Profit/Loss:** {'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}\n"
+                    f"• **Cash Runway:** {scenario}"
                     if urdu else
                     f"**Revenue Scenario Result** ({'-' if is_drop else '+'}{fmt_pkr(delta)}/month):\n"
                     f"• **Projected Monthly Income:** {fmt_pkr(new_inc)}\n"
-                    f"• **Projected Monthly Profit/Loss:** {'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}"
+                    f"• **Projected Monthly Profit/Loss:** {'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}\n"
+                    f"• **Cash Runway:** {scenario}"
                 )
 
-            delta = (exp * ent["percent"] / 100.0) if ent["percent"] else (ent["amount"] or 100000.0)
-            new_exp = max(1000.0, exp - delta) if is_cut else (exp + delta)
+            if ent["percent"] is None and ent["amount"] is None:
+                return "Kharchon mein kitni PKR ya percent tabdeeli hogi?" if urdu else "Specify the expense change as a PKR amount or percentage."
+            delta = (exp * ent["percent"] / 100.0) if ent["percent"] is not None else ent["amount"]
+            new_exp = max(0.0, exp - delta) if is_cut else (exp + delta)
             new_net = inc - new_exp
-            new_runway = min(365, max(1, int(round(bal / max(new_exp / 30.0, 1.0)))))
-            runway_diff = new_runway - runway
+            new_runway = _runway_label(_scenario_runway(bal, inc, new_exp))
             sign = "-" if is_cut else "+"
             return (
                 f"**What-If Expense Result** ({sign}{fmt_pkr(delta)}/month, {months} months):\n"
                 f"• **New Monthly Expense:** {fmt_pkr(new_exp)}\n"
                 f"• **New Monthly Profit/Loss:** {'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}\n"
-                f"• **Cash Runway:** {runway} days → **{new_runway} days** ({runway_diff:+d} days)"
+                f"• **Cash Runway:** {runway_label} → **{new_runway}**"
                 if urdu else
                 f"**What-If Expense Result** ({sign}{fmt_pkr(delta)}/month for {months} months):\n"
                 f"• **Projected Monthly Expense:** {fmt_pkr(new_exp)}\n"
                 f"• **Projected Monthly Profit/Loss:** {'+' if new_net>=0 else '-'}{fmt_pkr(abs(new_net))}\n"
-                f"• **Cash Runway:** {runway} days → **{new_runway} days** ({runway_diff:+d} days)"
+                f"• **Cash Runway:** {runway_label} → **{new_runway}**"
             )
 
         if intent == "financial_advice":
-            top_cat = p["top_categories"][0]["category"] if p.get("top_categories") else "operating costs"
-            top_amt = p["top_categories"][0]["amount"] if p.get("top_categories") else exp * 0.25
-            save_15 = top_amt * 0.15
+            top = p.get("top_categories", [])
+            cost_advice_ur = (
+                f"1. **Top Cost Control:** Sab se bara kharcha **{top[0]['category']}** "
+                f"({fmt_pkr(top[0]['amount'])} observed total) hai; 15% reduction is period mein "
+                f"**{fmt_pkr(top[0]['amount'] * 0.15)}** bacha sakti hai.\n"
+                if top else
+                "1. **Top Cost Control:** Categorized expense data dastyab nahin.\n"
+            )
+            cost_advice_en = (
+                f"1. **Optimize Top Cost:** Largest observed expense is **{top[0]['category']}** "
+                f"({fmt_pkr(top[0]['amount'])} across the observed period); a 15% reduction would save "
+                f"**{fmt_pkr(top[0]['amount'] * 0.15)}** over that period.\n"
+                if top else
+                "1. **Optimize Top Cost:** No categorized expense data is available.\n"
+            )
             return (
                 f"Aap ke live data ke mutabiq **CashPulse Action Plan**:\n"
-                f"1. **Top Cost Control:** Sab se bara kharcha **{top_cat}** ({fmt_pkr(top_amt)}) hai — 15% optimization se mahana **{fmt_pkr(save_15)}** bachat hogi.\n"
-                f"2. **Runway Reserve:** Abhi runway **{runway} days** hai; safe buffer kam az kam **90 days** rakhein.\n"
+                f"{cost_advice_ur}"
+                f"2. **Cash Runway:** {runway_label}.\n"
                 f"3. **Simulate First:** Koi bhi hiring ya bara kharcha karne se pehle mujh se profit/loss calculate karwa lein."
                 if urdu else
                 f"**Personalized Liquidity Advice** based on your data:\n"
-                f"1. **Optimize Top Cost:** Your largest expense is **{top_cat}** ({fmt_pkr(top_amt)}). Trimming it by 15% saves **{fmt_pkr(save_15)}/month**.\n"
-                f"2. **Target 90-Day Buffer:** Your current runway is **{runway} days**; aim for at least 90 days.\n"
+                f"{cost_advice_en}"
+                f"2. **Cash Runway:** {runway_label}.\n"
                 f"3. **Test Before Committing:** Simulate any hiring or big purchase here before committing."
             )
 

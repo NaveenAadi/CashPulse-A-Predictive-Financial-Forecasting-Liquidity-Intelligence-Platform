@@ -3,7 +3,10 @@ services:
     name: cashpulse-fyp
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements-training.txt && python ml/train_models.py && python chatbot/train_chatbot.py
+    buildCommand: >-
+      python -m pip install -r requirements.txt &&
+      python scripts/verify_release.py &&
+      python -m unittest discover -s tests -p "test_*.py"
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:

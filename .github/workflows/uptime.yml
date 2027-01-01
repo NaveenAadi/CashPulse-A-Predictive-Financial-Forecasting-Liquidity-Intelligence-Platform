@@ -1,18 +1,45 @@
-name: Keep Render backend awake
+name: CashPulse checks
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   schedule:
     - cron: "*/9 * * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  ping:
+  verify:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Check Render health
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+          cache: pip
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify release and saved models
+        run: python scripts/verify_release.py
+      - name: Run API and report tests
+        run: python -m unittest discover -s tests -p "test_*.py"
+
+  health:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check Render health and model availability
         env:
           HEALTH_URL: https://cashpulse-a-predictive-financial.onrender.com/api/health
         run: |
-          response="$(curl --fail --silent --show-error --max-time 30 "$HEALTH_URL")"
-          printf '%s' "$response" | python3 -c 'import json,sys; payload=json.load(sys.stdin); sys.exit(0 if payload.get("success") is True else "Health endpoint returned success=false")'
-          echo "Render health check passed."
+          response="$(curl --fail --silent --show-error --max-time 60 "$HEALTH_URL")"
+          printf '%s' "$response" | python3 -c 'import json,sys; p=json.load(sys.stdin); sys.exit(0 if all(p.get(k) is True for k in ("success","ml_loaded","chatbot_loaded")) else "Health or model availability check failed")'
+          echo "Render health and model checks passed."
