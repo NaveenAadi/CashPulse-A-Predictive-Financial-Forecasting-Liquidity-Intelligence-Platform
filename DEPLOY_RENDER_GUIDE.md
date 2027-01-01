@@ -15,7 +15,7 @@ CashPulse runs as a Python/FastAPI web service on Render. For persistent product
 If creating a service without the Blueprint, use:
 
 - **Runtime:** Python 3
-- **Build command:** `pip install -r requirements.txt`
+- **Build command:** `pip install -r requirements-training.txt && python ml/train_models.py && python chatbot/train_chatbot.py`
 - **Start command:** `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
 - **Health-check path:** `/api/health`
 
