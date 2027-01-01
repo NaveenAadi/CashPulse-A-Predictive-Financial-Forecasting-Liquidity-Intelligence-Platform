@@ -1,0 +1,18 @@
+name: Keep Render backend awake
+
+on:
+  schedule:
+    - cron: "*/9 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Render health
+        env:
+          HEALTH_URL: https://cashpulse-a-predictive-financial.onrender.com/api/health
+        run: |
+          response="$(curl --fail --silent --show-error --max-time 30 "$HEALTH_URL")"
+          printf '%s' "$response" | python3 -c 'import json,sys; payload=json.load(sys.stdin); sys.exit(0 if payload.get("success") is True else "Health endpoint returned success=false")'
+          echo "Render health check passed."

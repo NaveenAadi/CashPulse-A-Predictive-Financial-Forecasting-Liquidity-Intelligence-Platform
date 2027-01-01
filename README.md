@@ -86,6 +86,8 @@ Procfile                  Process start command for compatible hosts
 CHANGELOG.md              Release history
 render.yaml               Render build, start, health-check, and environment config
 SUPABASE_SETUP.md         Step-by-step Supabase connection tutorial
+.github/workflows/uptime.yml
+                          Scheduled Render health check (GitHub Actions)
 ```
 
 ## Persistence and configuration
@@ -157,3 +159,5 @@ OCR for scanned/image statements requires the Tesseract executable in addition t
 ## Deployment
 
 Deploy with Render using [DEPLOY_RENDER_GUIDE.md](DEPLOY_RENDER_GUIDE.md), then configure Supabase using [SUPABASE_SETUP.md](SUPABASE_SETUP.md). Render production uses Supabase PostgreSQL and a private Storage bucket for persistent data and reports.
+
+The GitHub Actions workflow in `.github/workflows/uptime.yml` checks the Render `/api/health` endpoint every nine minutes and can also be started manually. It runs only after the workflow is pushed to the repository's default branch. GitHub scheduled runs are best-effort and may be delayed, so the check does not guarantee that a free Render service will always stay awake.
