@@ -942,6 +942,10 @@ async function apiCall(method, endpoint, body = null, isForm = false) {
   const text = await res.text();
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch { throw new Error('Invalid server response'); }
+  if (res.status === 401 && authToken && endpoint !== '/auth/login' && endpoint !== '/auth/register') {
+    clearSession();
+    throw new Error('Your session expired. Please sign in again.');
+  }
   if (!res.ok) throw new Error(data.detail || data.message || `Error ${res.status}`);
   return data;
 }
@@ -953,7 +957,7 @@ function saveSession(token, user) {
   localStorage.setItem('cp_user', JSON.stringify(user));
 }
 
-function handleLogout() {
+function clearSession() {
   authToken = null;
   currentUser = null;
   transactions = [];
@@ -966,6 +970,10 @@ function handleLogout() {
   document.getElementById('registerForm')?.reset();
   toggleChatWidget(false);
   resetChatGreeting();
+}
+
+function handleLogout() {
+  clearSession();
   showToast('Logged out successfully', 'success');
 }
 
