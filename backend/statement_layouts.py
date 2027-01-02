@@ -73,6 +73,9 @@ def extract_available_balance_statement(pdf):
                 "balance": balance,
                 "balance_observed": True,
             })
+        # pdfplumber caches page objects and text maps. Release them as we
+        # progress so long statements do not retain every page's layout.
+        page.close()
     return result
 
 

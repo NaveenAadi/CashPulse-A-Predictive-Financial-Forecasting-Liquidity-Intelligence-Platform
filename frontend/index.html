@@ -1283,6 +1283,7 @@ let editingTxId = null;
 let selectedFile = null;
 let statementPreviewReady = false;
 let statementPassword = '';
+let statementPreviewToken = '';
 let statementBusy = false;
 let selectedBank = 'HBL';
 const charts = {};
@@ -1661,6 +1662,7 @@ function selectBank(btn, bank) {
 function resetStatementPreview() {
   statementPreviewReady = false;
   statementPassword = '';
+  statementPreviewToken = '';
   document.getElementById('uploadPreview').classList.add('hidden');
   document.getElementById('uploadStatus').className = 'upload-status hidden';
   document.getElementById('uploadProgress').classList.add('hidden');
@@ -1670,6 +1672,10 @@ function resetStatementPreview() {
 function uploadFileWithProgress(formData, onProgress) {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
+    const isPreview = formData.get('preview_only') === 'true';
+    const unavailableMessage = isPreview
+      ? 'The server could not preview the statement. Please try again shortly.'
+      : 'The server temporarily stopped responding. Check your transactions before retrying an import.';
     request.open('POST', API_BASE + '/upload/statement');
     request.timeout = 120000;
     if (authToken) request.setRequestHeader('Authorization', 'Bearer ' + authToken);
@@ -1677,13 +1683,16 @@ function uploadFileWithProgress(formData, onProgress) {
       if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
     });
     request.addEventListener('load', () => {
-      if ([502, 503, 504].includes(request.status)) {
-        reject(new Error('The server temporarily stopped responding. Check your transactions before retrying an import.'));
-        return;
-      }
       let data;
       try { data = request.responseText ? JSON.parse(request.responseText) : {}; }
-      catch { reject(new Error('Invalid server response')); return; }
+      catch {
+        reject(new Error([502, 503, 504].includes(request.status) ? unavailableMessage : 'Invalid server response'));
+        return;
+      }
+      if ([502, 503, 504].includes(request.status) && !data.code) {
+        reject(new Error(unavailableMessage));
+        return;
+      }
       if (request.status === 401 && authToken) {
         clearSession();
         reject(new Error('Your session expired. Please sign in again.'));
@@ -1696,8 +1705,8 @@ function uploadFileWithProgress(formData, onProgress) {
         resolve(data);
       }
     });
-    request.addEventListener('error', () => reject(new Error('Upload failed. Check your connection and try again.')));
-    request.addEventListener('timeout', () => reject(new Error('Upload timed out. Try a smaller file or check your connection.')));
+    request.addEventListener('error', () => reject(new Error(isPreview ? 'Preview failed. Check your connection and try again.' : unavailableMessage)));
+    request.addEventListener('timeout', () => reject(new Error(isPreview ? 'Preview timed out. Please try again shortly.' : unavailableMessage)));
     request.send(formData);
   });
 }
@@ -1777,7 +1786,8 @@ async function handleFileUpload() {
   fd.append('file', selectedFile);
   fd.append('bank', selectedBank);
   fd.append('preview_only', String(!importing));
-  if (statementPassword) fd.append('password', statementPassword);
+  if (importing && statementPreviewToken) fd.append('preview_token', statementPreviewToken);
+  else if (statementPassword) fd.append('password', statementPassword);
   const btn = document.getElementById('uploadProcessBtn');
   const status = document.getElementById('uploadStatus');
   const progress = document.getElementById('uploadProgress');
@@ -1836,11 +1846,14 @@ async function handleFileUpload() {
     status.className = 'upload-status success';
     if (!importing) {
       statementPreviewReady = true;
+      statementPreviewToken = result.previewToken || '';
+      if (statementPreviewToken) statementPassword = '';
       status.textContent = `${result.extractedCount} transactions ready for review. Import to save them.`;
     } else {
       status.textContent = `${result.extractedCount} transactions imported from ${result.bank || selectedBank}.`;
       selectedFile = null;
       statementPassword = '';
+      statementPreviewToken = '';
       document.getElementById('fileInput').value = '';
       document.getElementById('selectedFileMeta').textContent = 'No file selected yet.';
       statementPreviewReady = false;
@@ -1848,7 +1861,9 @@ async function handleFileUpload() {
       await refreshAllData();
     }
   } catch (err) {
+    if (err.code === 'PREVIEW_EXPIRED') resetStatementPreview();
     const messages = {
+      PREVIEW_EXPIRED: 'This preview has expired. Upload and preview the statement again.',
       PASSWORD_REQUIRED: 'Enter the statement password.',
       PASSWORD_INCORRECT: 'The password is incorrect.',
       ENCRYPTION_UNSUPPORTED: 'This encryption is unsupported. Export an unlocked statement from your bank.',

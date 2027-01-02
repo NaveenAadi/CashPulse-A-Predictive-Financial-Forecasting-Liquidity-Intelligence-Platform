@@ -12,6 +12,8 @@ import hashlib
 import sqlite3
 import tempfile
 import zipfile
+import threading
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 from urllib.error import HTTPError, URLError
@@ -158,6 +160,10 @@ class PostgresConnection:
 
     def execute(self, query, parameters=()):
         return self.connection.execute(query.replace("?", "%s"), parameters)
+
+    def executemany(self, query, parameters):
+        with self.connection.cursor() as cursor:
+            cursor.executemany(query.replace("?", "%s"), parameters)
 
     def commit(self):
         self.connection.commit()
@@ -561,6 +567,46 @@ app.add_middleware(
 
 upload_jobs: Dict[str, Dict[str, Any]] = {}
 
+# Short-lived, user-bound previews avoid extracting a PDF twice. The original
+# file is still checked on import, and the database enforces duplicate imports.
+_statement_previews = OrderedDict()
+_statement_preview_lock = threading.Lock()
+_statement_preview_ttl = 600
+_statement_preview_limit = 32
+_pdf_parse_slots = threading.BoundedSemaphore(1)
+
+
+def _statement_fingerprint(bank, raw):
+    digest = hashlib.sha256()
+    digest.update(bank.encode())
+    digest.update(b"\0")
+    digest.update(raw)
+    return digest.hexdigest()
+
+
+def _save_statement_preview(user_id, fingerprint, parsed):
+    now = time.monotonic()
+    token = secrets.token_urlsafe(32)
+    with _statement_preview_lock:
+        expired = [key for key, value in _statement_previews.items() if value[0] <= now]
+        for key in expired:
+            del _statement_previews[key]
+        while len(_statement_previews) >= _statement_preview_limit:
+            _statement_previews.popitem(last=False)
+        _statement_previews[token] = (now + _statement_preview_ttl, user_id, fingerprint, parsed)
+    return token
+
+
+def _get_statement_preview(token, user_id, fingerprint):
+    with _statement_preview_lock:
+        value = _statement_previews.get(token)
+        if value and value[0] <= time.monotonic():
+            del _statement_previews[token]
+            value = None
+        if not value or value[1] != user_id or not hmac.compare_digest(value[2], fingerprint):
+            raise StatementError(409, "PREVIEW_EXPIRED", "This preview has expired. Please preview the statement again.")
+        return value[3]
+
 # ── SCHEMAS ────────────────────────────────────────────────────────────────
 class RegisterReq(BaseModel):
     name: str
@@ -856,7 +902,9 @@ def parse_statement_bytes(filename: str, raw_bytes: bytes, password: str = "") -
                             parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": cr, "type": "income", "balance": bal, "balance_observed": balance_observed})
                         elif dr > 0:
                             parsed.append({"date": dt.strftime("%Y-%m-%d"), "description": desc, "amount": dr, "type": "expense", "balance": bal, "balance_observed": balance_observed})
-                extracted_text += "\n" + (page.extract_text() or "")
+                if not parsed:
+                    extracted_text += "\n" + (page.extract_text() or "")
+                page.close()
         if parsed:
             return parsed
     elif ext in (".png", ".jpg", ".jpeg") and pytesseract is not None:
@@ -903,25 +951,34 @@ async def upload_statement(
     period: str = Form("Current statement"),
     preview_only: bool = Form(False),
     password: str = Form(""),
-    user=Depends(get_current_user)
+    user=Depends(get_current_user),
+    preview_token: str = Form("")
 ):
     raw = await file.read(10 * 1024 * 1024 + 1)
     if len(raw) > 10 * 1024 * 1024:
         raise StatementError(413, "FILE_TOO_LARGE", "Statement files must be at most 10 MB.")
     filename = file.filename or "statement.csv"
     supplied_password = password if isinstance(password, str) else ""
+    supplied_preview = preview_token if isinstance(preview_token, str) else ""
     # PDF extraction and model inference are synchronous and can take a long
     # time. Keep the ASGI event loop available for health checks and other users.
     return await run_in_threadpool(
-        process_statement, raw, filename, bank, preview_only, supplied_password, user
+        process_statement, raw, filename, bank, preview_only, supplied_password, user, supplied_preview
     )
 
 
-def process_statement(raw, filename, bank, preview_only, supplied_password, user):
+def parse_and_categorize_statement(raw, filename, supplied_password, user):
     if supplied_password:
         check_attempts(user["id"])
     try:
-        parsed = parse_statement_bytes(filename, raw, supplied_password)
+        is_pdf = os.path.splitext(filename.lower())[1] == ".pdf"
+        if is_pdf and not _pdf_parse_slots.acquire(blocking=False):
+            raise StatementError(503, "STATEMENT_BUSY", "Another PDF is being processed. Please try again shortly.")
+        try:
+            parsed = parse_statement_bytes(filename, raw, supplied_password)
+        finally:
+            if is_pdf:
+                _pdf_parse_slots.release()
     except PDFPasswordIncorrect:
         if supplied_password:
             record_failure(user["id"])
@@ -955,17 +1012,26 @@ def process_statement(raw, filename, bank, preview_only, supplied_password, user
     for item in expense_items:
         if item["category"] is None:
             item["category"] = categorize_transaction(item["description"], item["type"])
+    return parsed
+
+
+def process_statement(raw, filename, bank, preview_only, supplied_password, user, preview_token=""):
+    fingerprint = _statement_fingerprint(bank, raw)
+    if preview_token and not preview_only:
+        parsed = _get_statement_preview(preview_token, user["id"], fingerprint)
+    else:
+        parsed = parse_and_categorize_statement(raw, filename, supplied_password, user)
     preview = [
         {key: item[key] for key in ("date", "description", "amount", "type", "category")}
         for item in parsed[:10]
     ]
     if preview_only is True:
+        token = _save_statement_preview(user["id"], fingerprint, parsed)
         return {"success": True, "data": {
             "status": "preview", "extractedCount": len(parsed), "bank": bank,
-            "preview": preview, "warnings": balance_warnings(parsed)
+            "preview": preview, "warnings": balance_warnings(parsed), "previewToken": token
         }}
 
-    fingerprint = hashlib.sha256(bank.encode() + b"\0" + raw).hexdigest()
     conn = get_db()
     try:
         claimed = conn.execute(
@@ -975,14 +1041,17 @@ def process_statement(raw, filename, bank, preview_only, supplied_password, user
         ).fetchone()
         if not claimed:
             raise HTTPException(status_code=409, detail="This statement has already been imported.")
-        for item in parsed:
-            conn.execute(
-                "INSERT INTO transactions (user_id, transaction_date, description, amount, transaction_type, category, bank, balance, balance_observed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (user["id"], item["date"], item["description"], item["amount"], item["type"], item["category"], bank, item.get("balance", 0.0), item.get("balance_observed", False))
-            )
+        conn.executemany(
+            "INSERT INTO transactions (user_id, transaction_date, description, amount, transaction_type, category, bank, balance, balance_observed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(user["id"], item["date"], item["description"], item["amount"], item["type"], item["category"], bank, item.get("balance", 0.0), item.get("balance_observed", False)) for item in parsed]
+        )
         conn.commit()
     finally:
         conn.close()
+
+    if preview_token:
+        with _statement_preview_lock:
+            _statement_previews.pop(preview_token, None)
 
     upload_id = str(uuid.uuid4())[:8]
     upload_jobs[upload_id] = {
