@@ -25,6 +25,7 @@ from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Hea
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from openpyxl.utils.exceptions import InvalidFileException
 from pdfminer.pdfdocument import PDFPasswordIncorrect, PDFEncryptionError
 from pdfminer.pdfparser import PDFSyntaxError
@@ -909,6 +910,14 @@ async def upload_statement(
         raise StatementError(413, "FILE_TOO_LARGE", "Statement files must be at most 10 MB.")
     filename = file.filename or "statement.csv"
     supplied_password = password if isinstance(password, str) else ""
+    # PDF extraction and model inference are synchronous and can take a long
+    # time. Keep the ASGI event loop available for health checks and other users.
+    return await run_in_threadpool(
+        process_statement, raw, filename, bank, preview_only, supplied_password, user
+    )
+
+
+def process_statement(raw, filename, bank, preview_only, supplied_password, user):
     if supplied_password:
         check_attempts(user["id"])
     try:
@@ -931,9 +940,21 @@ async def upload_statement(
     if supplied_password:
         clear_attempts(user["id"])
 
+    expense_items = [item for item in parsed if item["type"] != "income"]
     for item in parsed:
-        cat = categorize_transaction(item["description"], item["type"])
-        item["category"] = cat
+        item["category"] = "Client Payment" if item["type"] == "income" else None
+    if expense_items and nlp_model is not None:
+        try:
+            predictions = nlp_model.predict([
+                f"{item['description']} {item['type']}" for item in expense_items
+            ])
+            for item, prediction in zip(expense_items, predictions):
+                item["category"] = str(prediction)
+        except Exception:
+            pass
+    for item in expense_items:
+        if item["category"] is None:
+            item["category"] = categorize_transaction(item["description"], item["type"])
     preview = [
         {key: item[key] for key in ("date", "description", "amount", "type", "category")}
         for item in parsed[:10]

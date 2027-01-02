@@ -1673,6 +1673,10 @@ function uploadFileWithProgress(formData, onProgress) {
       if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
     });
     request.addEventListener('load', () => {
+      if ([502, 503, 504].includes(request.status)) {
+        reject(new Error('The server temporarily stopped responding. Check your transactions before retrying an import.'));
+        return;
+      }
       let data;
       try { data = request.responseText ? JSON.parse(request.responseText) : {}; }
       catch { reject(new Error('Invalid server response')); return; }

@@ -3,6 +3,8 @@ from io import BytesIO
 import os
 import tempfile
 import unittest
+import time
+from unittest.mock import patch
 from pathlib import Path
 
 _test_dir = tempfile.TemporaryDirectory(prefix="cashpulse-report-api-")
@@ -26,6 +28,24 @@ main.REPORTS_DIR = _test_dir.name
 
 
 class ReportApiTests(unittest.TestCase):
+    def test_statement_processing_does_not_block_event_loop(self):
+        def slow_processing(*args):
+            time.sleep(0.3)
+            return {"success": True}
+
+        async def exercise():
+            upload = main.UploadFile(filename="sample.csv", file=BytesIO(b"test"))
+            task = asyncio.create_task(main.upload_statement(
+                upload, bank="Meezan Bank", preview_only=True, password="",
+                user={"id": 1},
+            ))
+            await asyncio.sleep(0.05)
+            self.assertFalse(task.done())
+            self.assertTrue((await task)["success"])
+
+        with patch.object(main, "process_statement", side_effect=slow_processing):
+            asyncio.run(exercise())
+
     def test_balance_warning_preserves_source_values(self):
         from backend.statement_layouts import balance_warnings
 
