@@ -1,4 +1,5 @@
 import asyncio
+import json
 from io import BytesIO
 import os
 import tempfile
@@ -28,6 +29,47 @@ main.REPORTS_DIR = _test_dir.name
 
 
 class ReportApiTests(unittest.TestCase):
+    def test_private_storage_report_round_trip(self):
+        files = {}
+
+        def storage(request, timeout):
+            self.assertEqual(timeout, 30)
+            self.assertEqual(dict((k.lower(), v) for k, v in request.header_items())["apikey"], "test-key")
+            method = request.get_method()
+            if method == "DELETE":
+                for key in json.loads(request.data)["prefixes"]:
+                    files.pop("https://storage.example.test/storage/v1/object/reports/" + key, None)
+                return BytesIO(b"{}")
+            if method == "POST":
+                files[request.full_url] = request.data
+                return BytesIO(b"{}")
+            return BytesIO(files[request.full_url])
+
+        conn = main.get_db()
+        conn.execute(
+            "INSERT INTO users (id, name, email, password_hash) VALUES (?, ?, ?, ?)",
+            (13, "Storage Test", "storage@example.test", "not-used"),
+        )
+        conn.execute(
+            "INSERT INTO transactions (user_id, transaction_date, description, amount, transaction_type, category, bank) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (13, "2026-01-03", "Office rent", 200, "expense", "Rent", "HBL"),
+        )
+        conn.commit()
+        conn.close()
+        user = {"id": 13, "name": "Storage Test", "role": "Accountant"}
+        with patch.multiple(main, REPORTS_IN_SUPABASE=True, SUPABASE_URL="https://storage.example.test",
+                            SUPABASE_REPORTS_BUCKET="reports", SUPABASE_API_KEY="test-key",
+                            SUPABASE_SECRET_KEY="test-key"), patch.object(main, "urlopen", side_effect=storage):
+            for fmt, signature in (("xlsx", b"PK"), ("pdf", b"%PDF")):
+                result = main.generate_report(ReportReq(type="transaction_analysis", format=fmt), user)
+                report_id = result["data"]["id"]
+                response = main.download_report(report_id, user)
+                self.assertTrue(response.body.startswith(signature))
+            for key in list(files):
+                main.delete_report_file(key.split("/object/reports/", 1)[1])
+            self.assertFalse(files)
+
     def test_statement_processing_does_not_block_event_loop(self):
         def slow_processing(*args):
             time.sleep(0.3)

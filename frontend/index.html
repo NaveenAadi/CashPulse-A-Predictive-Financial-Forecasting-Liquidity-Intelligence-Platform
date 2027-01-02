@@ -1318,7 +1318,11 @@ async function apiCall(method, endpoint, body = null, isForm = false) {
   const res = await fetch(API_BASE + endpoint, opts);
   const text = await res.text();
   let data = {};
-  try { data = text ? JSON.parse(text) : {}; } catch { throw new Error('Invalid server response'); }
+  try { data = text ? JSON.parse(text) : {}; } catch {
+    throw new Error(res.status >= 500
+      ? 'The server could not complete the request. Please try again.'
+      : 'Invalid server response');
+  }
   if (res.status === 401 && authToken && endpoint !== '/auth/login' && endpoint !== '/auth/register') {
     clearSession();
     throw new Error('Your session expired. Please sign in again.');

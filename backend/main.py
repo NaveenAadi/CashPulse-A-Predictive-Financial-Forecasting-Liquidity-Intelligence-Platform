@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import Request as URLRequest, urlopen
 
 import joblib
 import numpy as np
@@ -318,7 +318,7 @@ def _storage_request(method: str, object_path: str, data: Optional[bytes] = None
     if method == "POST":
         headers["x-upsert"] = "false"
 
-    request = Request(url, data=data, headers=headers, method=method)
+    request = URLRequest(url, data=data, headers=headers, method=method)
     try:
         with urlopen(request, timeout=30) as response:
             return response.read()
@@ -1175,7 +1175,13 @@ def generate_report(req: ReportReq, user=Depends(get_current_user)):
     stored_path = fpath
     if REPORTS_IN_SUPABASE:
         stored_path = f"{user['id']}/{filename}"
-        upload_report_file(fpath, stored_path)
+        try:
+            upload_report_file(fpath, stored_path)
+        finally:
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
 
     conn = get_db()
     conn.execute(
